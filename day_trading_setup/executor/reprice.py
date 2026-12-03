@@ -245,6 +245,66 @@ def true_price(bars, when, stock=None, delta=None, at=None):
     return None, "no trades within 5 minutes" + (" (30 with the stock price)" if can_adjust else "")
 
 
+_OPT = re.compile(r"^\.([A-Z]+)(\d{6})([CP])(\d+(?:\.\d+)?)$")
+NEIGHBOUR_STEPS = (0.5, 1, 1.5, 2, 2.5, 5, 7.5, 10, 15, 20)
+
+
+def neighbour_symbols(symbol):
+    """Same-expiry, same-right symbols around this strike (fixed 2026-12-03)."""
+    m = _OPT.match(symbol or "")
+    if not m:
+        return []
+    root, exp, right, k = m.group(1), m.group(2), m.group(3), float(m.group(4))
+    fmt = lambda x: str(int(x)) if x == int(x) else str(round(x, 2))
+    return [f".{root}{exp}{right}{fmt(k + sg * d)}" for d in NEIGHBOUR_STEPS for sg in (-1, 1) if k + sg * d > 0]
+
+
+def interpolated_price(symbol, bars_by_symbol, when, stock=None):
+    """(price, how) from the nearest strikes below and above that traded within 5 minutes of the
+    fill, interpolated by strike; None if either side is missing (fixed 2026-12-03: ANET's 197.5
+    call, untraded until 11:46, was booked at a stale delayed quote of 5.12 against ~3.7)."""
+    m = _OPT.match(symbol or "")
+    if not m:
+        return None
+    k = float(m.group(4))
+    t = int(when.timestamp() * 1000); minute = t - t % 60000
+    near = {}
+    for sym in neighbour_symbols(symbol):
+        b = bars_by_symbol.get(sym) or {}
+        ms = [x for x in b if abs(x - minute) <= WINDOW_MS]
+        if ms:
+            x = min(ms, key=lambda x: abs(x - minute))
+            near[float(_OPT.match(sym).group(4))] = (b[x][0] if x >= minute else b[x][1], sym)
+    lo = max((x for x in near if x < k), default=None); hi = min((x for x in near if x > k), default=None)
+    if lo is None or hi is None:
+        return None
+    (pl, sl), (ph, sh) = near[lo], near[hi]
+    # by implied volatility, not price: option prices curve with the strike, so a straight line between
+    # two strikes overstates the one in the middle. Needs the stock price at the fill; else no estimate.
+    from day_trading_setup.executor import estimate
+    s_px = _stock_at(stock, minute, 0) if stock else None
+    if not s_px:
+        return None
+    exp = datetime.strptime("20" + m.group(2), "%Y%m%d").date(); right = m.group(3)
+    yrs = estimate.years_to(exp, when)
+    vl = estimate.implied_vol(pl, s_px, lo, yrs, right); vh = estimate.implied_vol(ph, s_px, hi, yrs, right)
+    if not vl or not vh:
+        return None
+    vol = vl + (k - lo) / (hi - lo) * (vh - vl)
+    price = round(estimate.bs_price(s_px, k, yrs, vol, right), 2)
+    return price, (f"no trade in this strike near the fill: from {sl} {pl:.2f} and {sh} {ph:.2f} "
+                   f"(implied volatility {vl:.0%} / {vh:.0%}, stock {s_px:.2f})")
+
+
+def _gap_min(how, fill_iso):
+    """Minutes between the fill and the 1-minute trade its price came from (999 if none)."""
+    m = re.search(r"1m (?:open|close) (\d\d):(\d\d)", how or "")
+    if not m:
+        return 999
+    f = datetime.fromisoformat(fill_iso).astimezone(NY)
+    return abs(int(m.group(1)) * 60 + int(m.group(2)) - (f.hour * 60 + f.minute))
+
+
 def signed_delta(trade):
     d = trade.get("delta")
     if d is None:
@@ -317,6 +377,14 @@ def run(mode="dry", since="2026-10-14T09:30", redo=None):
             continue
         price, how = true_price(bars[streamer_symbol(t)], datetime.fromisoformat(ev["t"]),
                                 bars.get(t["ticker"]), signed_delta(t), alert_price(ev, t["ticker"]))
+        if price is None or _gap_min(how, ev["t"]) > WINDOW_MS / 60000:
+            nb = neighbour_symbols(streamer_symbol(t))
+            missing = [x for x in nb if x not in bars]
+            for i in range(0, len(missing), CANDLE_BATCH):
+                bars.update(asyncio.run(_candles(missing[i:i + CANDLE_BATCH], start)))
+            est = interpolated_price(streamer_symbol(t), bars, datetime.fromisoformat(ev["t"]), bars.get(t["ticker"]))
+            if est:
+                price, how = est
         spread = (ev["ask"] - ev["bid"]) if ev.get("bid") is not None and ev.get("ask") is not None else None
         minute = int(datetime.fromisoformat(ev["t"]).timestamp() * 1000) // 60000 * 60000
         traded = sum(1 for m in bars[streamer_symbol(t)] if minute - 29 * 60000 <= m <= minute)

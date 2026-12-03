@@ -555,6 +555,11 @@ def build_day(day, mode="dry", ladder=False):
     accounts = [t["account"] for t in trades if t["account"] and t["sized_off"] in ("IBKR", "notional")]
     tls = time_limit_summary(trades)
     notes = []
+    # fills still priced at the 15-minute-delayed quote (no 1-minute trade in the strike or its
+    # neighbours): said on the day, since the page no longer shows per-trade notes (2026-12-03)
+    stale = [f"{t['ticker']} {t['opened']}" for t in trades if any("priced at the recorded (delayed) quote" in n for n in t.get("notes", []))]
+    if stale:
+        notes.append(f"Priced at the delayed quote (no real 1-minute price for the option or its neighbouring strikes, so the P&L is less certain): {', '.join(stale)}.")
     if tls:
         names = ", ".join(tls["would_sell_tickers"]) or "none"
         notes.append(f"Time limit test ({tls['minutes'] // 60} h, not traded): {tls['checked']} trade(s) still short of 2R at the "

@@ -1213,6 +1213,25 @@ class StaleExitTest(unittest.TestCase):
         self.assertEqual(closed, ["AMD", "PANW"])
 
 
+class RepriceNeighbourTest(unittest.TestCase):
+    """2026-12-03: a strike with no trade near the fill is priced from the neighbouring strikes."""
+
+    def test_interpolates_between_traded_strikes(self):
+        from day_trading_setup.executor import reprice
+        from day_trading_setup.executor.journal import NY
+        when = datetime(2026, 12, 2, 9, 35, 11, tzinfo=NY); m = int(when.timestamp() * 1000) // 60000 * 60000
+        bars = {".ANET261204C195": {m: (4.90, 4.80)}, ".ANET261204C200": {m: (2.58, 2.50)}, ".ANET261204C197.5": {}}
+        stock = {m: (196.01, 196.0)}
+        price, how = reprice.interpolated_price(".ANET261204C197.5", bars, when, stock)
+        self.assertTrue(2.58 < price < 3.74, price)                       # below the straight line between the two strikes
+        self.assertIn("implied volatility", how)
+        self.assertIsNone(reprice.interpolated_price(".ANET261204C197.5", bars, when))                          # no stock price
+        self.assertIsNone(reprice.interpolated_price(".ANET261204C197.5", {".ANET261204C195": {m: (4.9, 4.8)}}, when, stock))   # one side only
+        self.assertEqual(reprice._gap_min("1m open 09:53 +0.78 (delta x stock ...)", "2026-12-01T09:35:11-05:00"), 18)
+        self.assertEqual(reprice._gap_min("no trades within 5 minutes", "2026-12-01T09:35:11-05:00"), 999)
+        self.assertIn(".ANET261204C195", reprice.neighbour_symbols(".ANET261204C197.5"))
+
+
 class RepriceStockPriceTest(unittest.TestCase):
     """reprice.alert_price (fixed 2026-12-03): a day-rule sale's alert is another stock's MARK."""
 
