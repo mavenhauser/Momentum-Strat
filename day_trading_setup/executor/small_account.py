@@ -42,7 +42,13 @@ SMALL_MAX_OPEN = 6
 MAIN_SIZE = {"A+ OUTSIDE": 0.05, "A OUTSIDE": 0.035}
 MAIN_SIZE_DEFAULT = 0.025
 MIN_DAY_VOLUME = 100
-MAX_RUNGS = 20
+MAX_RUNGS = 40
+# Its own contracts (2026-12-03, user: "buy further out contracts and not mimic the main account"):
+# the ladder starts at the money, not at the main trade's strike, and has its own floors, lower
+# than the main account's (delta 0.15, $0.50), so a $250-$500 budget can still buy 2-4 contracts
+# of a high-priced stock (it missed MU and DELL on Dec 2). Exits still follow the main trade.
+SMALL_MIN_DELTA = 0.07        # user choice 2026-12-03 (Nov 30-Dec 2: 28 of 32 trades taken vs 19 at 0.15)
+SMALL_MIN_PRICE = 0.15
 
 
 def _price(ev):
@@ -78,12 +84,14 @@ def candidate_strikes(t, budget):
     """Strikes from the main trade's strike outward (calls up, puts down), guided by Black-Scholes so
     the cheap enough ones are reached: the main strike, its next rungs, and the rungs around the
     strikes that price at budget/400 and budget/200."""
-    k0, right, s = float(t["strike"]), t["right"], t["tv_entry"]
+    km, right, s = float(t["strike"]), t["right"], t["tv_entry"]
     p0 = _price(t["buy"]); exp = date.fromisoformat(t["expiry"])
     when = datetime.fromisoformat(t["buy"]["t"]).astimezone(NY)
     yrs = estimate.years_to(exp, when)
-    vol = estimate.implied_vol(p0, s, k0, yrs, right) or 0.5
+    vol = estimate.implied_vol(p0, s, km, yrs, right) or 0.5        # volatility from the main contract's price
     step = strike_step(s); sg = 1 if right == "C" else -1
+    # start at the money (the nearest strike at or out of the money), not at the main trade's strike
+    k0 = math.ceil(s / step) * step if right == "C" else math.floor(s / step) * step
     # every rung from the main strike outward, as far as Black-Scholes says the 4-contract price lies
     # (+2 rungs for the volatility smile), at least 4 rungs, at most MAX_RUNGS
     target = budget / (settings.TARGET_CONTRACTS * 100)
@@ -155,12 +163,12 @@ def choose(t, budget, m1, yrs_vol):
         iv = estimate.implied_vol(p, s, k, yrs, right)
         d = abs(estimate.bs_delta(s, k, yrs, iv, right)) if iv else None
         rows.append((k, sym, p, d, vol))
-    floor = settings.MIN_DELTA
+    floor = SMALL_MIN_DELTA
     for need, rule in ((settings.TARGET_CONTRACTS, f"{settings.TARGET_CONTRACTS}+ contracts"),
                        (settings.MIN_CONTRACTS_TO_TRIM, f"{settings.MIN_CONTRACTS_TO_TRIM}+ contracts")):
         for k, sym, p, d, vol in rows:
             q = int(budget // (p * 100))
-            if p >= settings.MIN_OPTION_PRICE and d is not None and d >= floor and vol >= MIN_DAY_VOLUME and q >= need:
+            if p >= SMALL_MIN_PRICE and d is not None and d >= floor and vol >= MIN_DAY_VOLUME and q >= need:
                 return sym, k, q, p, d, rule
     return None, None, 0, None, None, f"no strike at delta {floor}+ buys {settings.MIN_CONTRACTS_TO_TRIM} within ${budget:,.0f}"
 
