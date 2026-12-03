@@ -180,14 +180,17 @@ def build_day(day, trades, start_bal, carried, fetch=fetch_candles):
     m1 = fetch(syms, day)
     records, live = [], dict(carried)
     events = []
+    # Ordered by the exact time (fixed 2026-12-03): by the minute with sales first, a trade the
+    # main account bought and sold within one minute (PANW Dec 1, PLTR Dec 2) had its sale
+    # handled before its buy, so the shadow kept it open.
     for t in buys:
-        events.append((_hm(t["buy"]["t"]), 1, "buy", t))
+        events.append((_hm(t["buy"]["t"]), 1, "buy", t, None, t["buy"]["t"]))
     for t in trades:
         for s in t.get("sells", []):
             if (s.get("t") or "")[:10] == d and s.get("qty"):
-                events.append((_hm(s["t"]), 0, "sell", t, s))
+                events.append((_hm(s["t"]), 0, "sell", t, s, s["t"]))
     bal = start_bal
-    for ev in sorted(events, key=lambda e: (e[0], e[1])):
+    for ev in sorted(events, key=lambda e: (datetime.fromisoformat(e[5]), e[1])):
         t = ev[3]; k = _key(t)
         if ev[2] == "buy":
             budget, kv = cand[k]

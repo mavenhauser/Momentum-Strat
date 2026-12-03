@@ -1260,6 +1260,16 @@ class SmallAccountTest(unittest.TestCase):
             return out
         return fetch
 
+    def test_sale_in_the_entry_minute(self):
+        """Fixed 2026-12-03: bought 10:00:00 and sold 10:00:30 (PANW Dec 1) must not stay open."""
+        from day_trading_setup.executor import small_account as sa
+        t = self._t("X", "B inside", 1.0, [], qty=10, strike=100.0)
+        t["sells"] = [{"t": "2026-11-30T10:00:30-05:00", "true": 1.0, "qty": 10, "kind": "BE"}]
+        recs, carried = sa.build_day(sa.date(2026, 11, 30), [t], 10000.0, {}, fetch=self._fake({100.0: (1.0, {})}))
+        self.assertTrue(recs[0]["taken"])
+        self.assertEqual(sum(x["qty"] for x in recs[0]["sells"]), recs[0]["qty"])
+        self.assertEqual(carried, {})
+
     def test_steps_out_for_a_cheaper_strike_and_mirrors_sales(self):
         from day_trading_setup.executor import small_account as sa
         # main bought the 100 call at $6 (too dear for a $500 budget: 0 contracts); 104 at $1.20 buys 4
