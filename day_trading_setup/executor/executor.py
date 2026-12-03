@@ -877,6 +877,31 @@ def retry_pending(state, t):
     keep = []
     for item in pending:
         sig = signals.parse(item["raw"])
+        if sig.kind == "ENTRY":
+            # an entry that failed on a timeout (2026-12-03, ANT Dec 2): retried each minute until
+            # BACKFILL_ENTRY_MAX_MIN after its alert, like the missed-alert backup
+            age_min = (t - datetime.fromisoformat(item["t"])).total_seconds() / 60
+            if sig.ticker in state["positions"]:
+                log.info("pending entry %s dropped: %s is already held", item["raw"], sig.ticker)
+                continue
+            if age_min > settings.BACKFILL_ENTRY_MAX_MIN:
+                notify(f"{title('NOT BOUGHT')}\n{signal_line(sig)}\n\nThe entry kept failing for "
+                       f"{settings.BACKFILL_ENTRY_MAX_MIN} minutes after its alert ({h(item['t'][11:16])} ET), so it is dropped.")
+                log.info("pending entry %s dropped after %.1f min", item["raw"], age_min)
+                continue
+            broker = Broker()
+            try:
+                broker.connect()
+                broker.stock_now = sig.price
+                on_entry(broker, state, sig, t)
+                log.info("pending entry %s handled on retry %d", item["raw"], item["tries"] + 1)
+            except Exception as e:
+                item["tries"] += 1
+                log.warning("pending entry %s still failing (%s: %s)", item["raw"], type(e).__name__, e)
+                keep.append(item)
+            finally:
+                broker.close()
+            continue
         if sig.ticker not in state["positions"]:
             log.info("pending %s dropped: no open position any more", item["raw"])
             continue
@@ -1055,11 +1080,14 @@ def main(argv=None):
             time.sleep(ALERT_RETRY_PAUSE)
         if err is not None:
             queued = sig.kind in ("TARGET", "EXIT", "CHECK") and sig.ticker in state["positions"]
-            if queued:
+            entry_queued = sig.kind == "ENTRY" and sig.ticker not in state["positions"]
+            if queued or entry_queued:
                 state.setdefault("pending", []).append({"raw": sig.raw, "t": t.isoformat(), "tries": ALERT_ATTEMPTS})
                 save_state(state)
             notify(f"{title('ERROR')}\nAlert: <code>{h(sig.raw[:120])}</code>\n\n<b>{type(err).__name__}</b> {h(err)}"
                    + ("\n\n<i>Failed after %d tries; retrying every minute until it goes through.</i>" % ALERT_ATTEMPTS if queued
+                      else "\n\n<i>Failed after %d tries; retrying every minute for up to %d minutes after the alert.</i>"
+                      % (ALERT_ATTEMPTS, settings.BACKFILL_ENTRY_MAX_MIN) if entry_queued
                       else "\n\n<i>Failed after %d tries.</i>" % ALERT_ATTEMPTS))
             return 1
     return 0

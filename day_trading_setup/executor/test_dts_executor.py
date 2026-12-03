@@ -1167,6 +1167,30 @@ class DayRulesTest(unittest.TestCase):
         self.assertIn("day rules: no new entries today (daily loss limit", state["skipped"][-1]["reason"])
 
 
+class PendingEntryTest(unittest.TestCase):
+    """2026-12-03 (ANT Dec 2): an entry that failed on a timeout is retried each minute for 5 minutes."""
+
+    def test_retry_then_drop(self):
+        from day_trading_setup.executor import executor
+        NY = executor.NY
+        raw = "DTS: LONG ANT @ 109.08 | stop 106.44 | target 114.36 (2R) | OPEN breakout + first 5-min bar, QQQ gap -0.70% | QQQ +0.04% (1h +0.1%) above VWAP | grade B inside"
+        class B:
+            def connect(self): pass
+            def close(self): pass
+        bought, sent = [], []
+        state = {"positions": {}, "closed": [], "pending": [{"raw": raw, "t": "2026-12-02T09:36:44-05:00", "tries": 3}]}
+        with mock.patch.object(executor, "Broker", B), mock.patch.object(executor, "notify", sent.append), \
+             mock.patch.object(executor, "on_entry", lambda b, s, sig, t: bought.append((sig.ticker, t))):
+            executor.retry_pending(state, datetime(2026, 12, 2, 9, 38, tzinfo=NY))            # 1.3 min later: retried
+            self.assertEqual([x[0] for x in bought], ["ANT"])
+            self.assertEqual(state["pending"], [])
+            state["pending"] = [{"raw": raw, "t": "2026-12-02T09:36:44-05:00", "tries": 3}]
+            executor.retry_pending(state, datetime(2026, 12, 2, 9, 42, 30, tzinfo=NY))        # 5.8 min: dropped
+            self.assertEqual(len(bought), 1)
+            self.assertIn("NOT BOUGHT", sent[-1])
+            self.assertEqual(state["pending"], [])
+
+
 class StaleExitTest(unittest.TestCase):
     """Fixed 2026-12-03: TradingView's exit for its previous trade must not sell our new position."""
 
