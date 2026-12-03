@@ -1167,6 +1167,20 @@ class DayRulesTest(unittest.TestCase):
         self.assertIn("day rules: no new entries today (daily loss limit", state["skipped"][-1]["reason"])
 
 
+class RepriceStockPriceTest(unittest.TestCase):
+    """reprice.alert_price (fixed 2026-12-03): a day-rule sale's alert is another stock's MARK."""
+
+    def test_only_this_stocks_price(self):
+        from day_trading_setup.executor import reprice
+        mark = {"alert": "DTS: MARK LONG AVGO @ 345.60", "action": "SELL 4 @ 1.0 (day rules: ...)"}
+        self.assertIsNone(reprice.alert_price(mark, "LRCX"))                       # not LRCX's price
+        self.assertEqual(reprice.alert_price(mark, "AVGO"), 345.60)
+        self.assertEqual(reprice.alert_price(dict(mark, stock_px=188.2), "LRCX"), 188.2)   # the sale's own record wins
+        self.assertIsNone(reprice.alert_price({"alert": "DTS: QQQ 5M CLOSE 650.10 | open 649.00"}, "GOOGL"))
+        self.assertEqual(reprice.alert_price({"alert": "DTS: EXIT SHORT LRCX (STOP) @ 192.10"}, "LRCX"), 192.10)
+        self.assertEqual(reprice.alert_price({"alert": "DTS: EXIT SHORT LRCX (STOP) @ 192.10"}), 192.10)   # old call form
+
+
 class FileAccessTest(unittest.TestCase):
     """fsio (2026-11-28): iCloud Drive can refuse a file briefly with EDEADLK; retried, not lost."""
 

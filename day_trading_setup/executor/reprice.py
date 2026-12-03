@@ -192,9 +192,17 @@ def _stock_at(stock, minute, which):
     return stock[max(before)][1] if before else None
 
 
-def alert_price(ev):
-    """The stock price in the fill's TradingView alert ("... @ 221.12 ..."), if any."""
-    m = re.search(r"@ ([0-9]+(?:\.[0-9]+)?)", ev.get("alert") or "")
+def alert_price(ev, ticker=None):
+    """The stock price at the fill: the one recorded with the sale (since 2026-11-26), else the
+    price in the fill's TradingView alert ("... @ 221.12 ..."), but only if that alert is about
+    this stock. A day-rule sale is triggered by any stock's MARK alert, and that stock's price
+    once priced LRCX's put at 0.01 (Dec 1) and GOOGL's at 30.14 (Dec 2) (fixed 2026-12-03)."""
+    if ev.get("stock_px") is not None:
+        return float(ev["stock_px"])
+    alert = ev.get("alert") or ""
+    if ticker is not None and (alert.startswith("DTS: QQQ") or not re.search(rf"\b{re.escape(ticker)}\b", alert)):
+        return None
+    m = re.search(r"@ ([0-9]+(?:\.[0-9]+)?)", alert)
     return float(m.group(1)) if m else None
 
 
@@ -308,7 +316,7 @@ def run(mode="dry", since="2026-10-14T09:30", redo=None):
                                       "priced_at": now.isoformat(timespec="seconds")}
             continue
         price, how = true_price(bars[streamer_symbol(t)], datetime.fromisoformat(ev["t"]),
-                                bars.get(t["ticker"]), signed_delta(t), alert_price(ev))
+                                bars.get(t["ticker"]), signed_delta(t), alert_price(ev, t["ticker"]))
         spread = (ev["ask"] - ev["bid"]) if ev.get("bid") is not None and ev.get("ask") is not None else None
         minute = int(datetime.fromisoformat(ev["t"]).timestamp() * 1000) // 60000 * 60000
         traded = sum(1 for m in bars[streamer_symbol(t)] if minute - 29 * 60000 <= m <= minute)
