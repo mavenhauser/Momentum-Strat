@@ -1167,6 +1167,28 @@ class DayRulesTest(unittest.TestCase):
         self.assertIn("day rules: no new entries today (daily loss limit", state["skipped"][-1]["reason"])
 
 
+class StaleExitTest(unittest.TestCase):
+    """Fixed 2026-12-03: TradingView's exit for its previous trade must not sell our new position."""
+
+    def test_old_trades_exit_is_ignored(self):
+        from day_trading_setup.executor import executor
+        NY = executor.NY
+        closed = []
+        def run(pos, msg, when):
+            state = {"positions": {pos["ticker"]: pos}, "closed": []}
+            with mock.patch.object(executor, "close_position", lambda b, s, p, t, why, a: closed.append(p["ticker"])):
+                executor.on_exit(None, state, signals.parse(msg), when)
+        short = {"ticker": "PANW", "side": "SHORT", "opened_at": "2026-12-01T09:35:13-05:00", "events": []}
+        run(short, "DTS: EXIT LONG PANW (BE) @ 386.73", datetime(2026, 12, 1, 9, 35, 15, tzinfo=NY))   # Dec 1: wrong side
+        long_ = {"ticker": "AMD", "side": "LONG", "opened_at": "2026-12-02T09:35:07.62-05:00", "events": []}
+        run(long_, "DTS: EXIT LONG AMD (TRAIL) @ 459.21", datetime(2026, 12, 2, 9, 35, 7, 670000, tzinfo=NY))  # Dec 2: same second
+        self.assertEqual(closed, [])
+        self.assertIn("IGNORED exit", short["events"][-1]["action"])
+        run(dict(long_, events=[]), "DTS: EXIT LONG AMD (STOP) @ 452.28", datetime(2026, 12, 2, 10, 30, 11, tzinfo=NY))   # a real exit
+        run(dict(short, events=[]), "DTS: EXIT SHORT PANW (STOP) @ 397.99", datetime(2026, 12, 1, 9, 50, 10, tzinfo=NY))
+        self.assertEqual(closed, ["AMD", "PANW"])
+
+
 class RepriceStockPriceTest(unittest.TestCase):
     """reprice.alert_price (fixed 2026-12-03): a day-rule sale's alert is another stock's MARK."""
 

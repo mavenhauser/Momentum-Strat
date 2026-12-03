@@ -829,10 +829,34 @@ def confirm_results(state, t):
     return True
 
 
+EXIT_AFTER_ENTRY_MIN_S = 60    # a TradingView exit this soon after our entry belongs to its previous trade
+
+
+def stale_exit(pos, sig, t):
+    """Why a TradingView exit alert is not for this position, else None (fixed 2026-12-03).
+    TradingView can close yesterday's runner and open a new trade in the same bar; the old
+    trade's EXIT then arrives seconds after the new entry (Dec 1 PANW: EXIT LONG on our short;
+    Dec 2 AMD and PLTR: the Dec 1 runners' exits). TradingView checks a new trade's exits only
+    from the next bar, so a real exit can't come within a minute of the entry."""
+    if sig.side and pos.get("side") and sig.side != pos["side"]:
+        return f"it is for a {sig.side.lower()} and this position is a {pos['side'].lower()}"
+    try:
+        age = (t - datetime.fromisoformat(pos["opened_at"])).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return None
+    if 0 <= age < EXIT_AFTER_ENTRY_MIN_S:
+        return f"it came {age:.0f} s after this entry, so it belongs to TradingView's previous {pos['ticker']} trade"
+    return None
+
+
 def on_exit(broker, state, sig, t):
     pos = state["positions"].get(sig.ticker)
     if not pos:
         return log.info("exit alert for %s with no open position - ignored", sig.ticker)
+    stale = stale_exit(pos, sig, t)
+    if stale:
+        pos.setdefault("events", []).append({"t": t.isoformat(), "alert": sig.raw, "action": f"IGNORED exit: {stale}"})
+        return log.info("exit alert for %s ignored: %s", sig.ticker, stale)
     why = f"TradingView {sig.reason} @ {sig.price}"
     if sig.reason == "WEAK":                   # DTS Entry v17.0: runner sold early, at 3R
         why += " (QQQ against the trade)"
