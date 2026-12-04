@@ -1412,6 +1412,16 @@ class ExitTestsTest(unittest.TestCase):
         self.assertIsNone(journal.vf_test(t, self._rp(t, bars, vol))["fired"])
 
 
+class PlainNoteTest(unittest.TestCase):
+    def test_user_decision_dropped_from_telegram_notes(self):
+        from day_trading_setup.executor.executor import plain_note
+        self.assertEqual(plain_note("resized from 7 to 8 contracts: budget at the real entry price 3.00 "
+                                    "(end-of-day resize; user decision, 2026-11-17)"),
+                         "resized from 7 to 8 contracts: budget at the real entry price 3.00 (end-of-day resize)")
+        self.assertEqual(plain_note("Manual close (user decision): profit taken"), "Manual close: profit taken")
+        self.assertEqual(plain_note("priced at the recorded (delayed) quote"), "priced at the recorded (delayed) quote")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1486,3 +1496,4 @@ class OpeningQuoteTest(unittest.TestCase):
         self.assertIsNone(why)
         self.assertGreater(abs(pos["delta"]), 0.3)          # priced at 455.53, not at yesterday's 404
         self.assertGreater(pos["strike"], 455.0)            # at or out of the money
+

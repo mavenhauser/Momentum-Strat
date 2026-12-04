@@ -810,6 +810,14 @@ def prefetch_results(t):
         log.warning("reprice failed, results retried next minute: %s: %s", type(e).__name__, e)
 
 
+_USER_DECISION = re.compile(r"\s*\(user decision[^)]*\)|;\s*user decision[^);]*", re.I)
+
+
+def plain_note(note):
+    """A journal note as Telegram shows it: without "user decision, <date>" references (user, 2026-12-04)."""
+    return _USER_DECISION.sub("", note)
+
+
 def confirm_results(state, t):
     """Send each closed trade's P&L once its fills can be priced from 1-minute
     option history (the live quotes are ~15 minutes delayed): the CLOSED message
@@ -847,7 +855,7 @@ def confirm_results(state, t):
         e = journal.trade_entry(p, datetime.fromisoformat(p["closed_at"]).astimezone(NY).date(), lines, repriced)
         fills = f"Bought {e['buy']['qty']} @ <b>{px(e['buy']):.2f}</b> · " + ", ".join(
             f"sold {s['qty']} @ <b>{px(s):.2f}</b> ({h(s['kind'])})" for s in e["sells"])
-        note = "; ".join(e["notes"]) if e["notes"] else "confirmed at market prices (1-minute option prices)"
+        note = plain_note("; ".join(e["notes"])) if e["notes"] else "confirmed at market prices (1-minute option prices)"
         notify(f"{title('RESULT')}\n<b>{h(describe(p))}</b>\n{fills}\n\n"
                f"Trade P&amp;L: <b>{money(e['pnl_real'])}</b>\n<i>{h(note)}</i>")
         p["result_sent"] = True
