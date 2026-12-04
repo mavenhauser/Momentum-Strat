@@ -73,6 +73,28 @@ def price_now(mid, stock_then, stock_now, strike, expiry, right, t, delta=None):
     return None
 
 
+def from_vol(q, stock_now, strike, expiry, right, t):
+    """Opening-window estimate (bug fix 2026-12-04): a copy of a snapshot row
+    {bid, ask, iv, ...} priced with Black-Scholes at the live stock price from the
+    feed's own implied volatility (its Greeks event, computed on the pre-market stock
+    price), with the quote's spread kept and delta at the live price. Before ~09:47 the
+    delayed option quotes are the previous session's closing quotes, so moving them from
+    the delayed (pre-market) stock price misses an overnight gap. Unchanged (with
+    "adjusted": False) without a volatility or a live price."""
+    q = dict(q or {})
+    vol = q.get("iv")
+    if not vol or vol <= 0 or not stock_now:
+        q["adjusted"] = False
+        return q
+    yrs = years_to(expiry, t)
+    est = bs_price(stock_now, strike, yrs, vol, right)
+    bid, ask = q.get("bid"), q.get("ask")
+    half = (ask - bid) / 2 if bid is not None and ask and ask > bid else max(0.05, est * 0.05)
+    q.update(bid=round(max(est - half, 0.0), 2), ask=round(est + half, 2), delayed_bid=bid, delayed_ask=ask,
+             delta=bs_delta(stock_now, strike, yrs, vol, right), adjusted=True, how="open: feed volatility")
+    return q
+
+
 def shift_quote(q, stock_then, stock_now, strike, expiry, right, t):
     """A copy of a quote dict (bid / ask / delta ...) moved to the live stock price: the
     estimated mid with the delayed quote's spread kept, and delta at the live price.

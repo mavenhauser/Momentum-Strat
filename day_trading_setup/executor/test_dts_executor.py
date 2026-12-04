@@ -1414,3 +1414,75 @@ class ExitTestsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OpeningQuoteTest(unittest.TestCase):
+    """Bug fix 2026-12-04: before 09:47 the delayed option quotes are yesterday's closing
+    quotes; options are priced from the feed's implied volatility at the alert's price."""
+
+    def test_from_vol_prices_a_gap(self):
+        from day_trading_setup.executor import estimate
+        NY = estimate.NY
+        t = datetime(2026, 12, 3, 9, 36, 39, tzinfo=NY)
+        # Dec 3 PANW 460 call: yesterday's 0.00 / 0.20, feed volatility 0.79, stock 455.53
+        q = estimate.from_vol({"bid": 0.0, "ask": 0.2, "iv": 0.79}, 455.53, 460.0, date(2026, 12, 4), "C", t)
+        self.assertTrue(q["adjusted"])
+        self.assertAlmostEqual((q["bid"] + q["ask"]) / 2, 6.45, delta=0.1)
+        self.assertAlmostEqual(q["delta"], 0.43, delta=0.03)
+        self.assertEqual((q["delayed_bid"], q["delayed_ask"]), (0.0, 0.2))
+        self.assertFalse(estimate.from_vol({"bid": 1.0, "ask": 1.2}, 455.53, 460.0, date(2026, 12, 4), "C", t)["adjusted"])
+        # Dec 3 JPM 322.5 call: yesterday's 4.15 / 4.30, volatility 0.33, stock 319.14 -> ~1.15 (traded 1.20)
+        q = estimate.from_vol({"bid": 4.15, "ask": 4.30, "iv": 0.33}, 319.14, 322.5, date(2026, 12, 4), "C",
+                              datetime(2026, 12, 3, 9, 35, 12, tzinfo=NY))
+        self.assertAlmostEqual((q["bid"] + q["ask"]) / 2, 1.15, delta=0.05)
+
+    def test_window(self):
+        from day_trading_setup.executor import executor
+        NY = executor.NY
+        self.assertTrue(executor.opening_window(datetime(2026, 12, 3, 9, 35, tzinfo=NY)))
+        self.assertTrue(executor.opening_window(datetime(2026, 12, 3, 9, 46, 59, tzinfo=NY)))
+        self.assertFalse(executor.opening_window(datetime(2026, 12, 3, 9, 47, tzinfo=NY)))
+        self.assertFalse(executor.opening_window(datetime(2026, 12, 3, 9, 29, tzinfo=NY)))
+
+    def _broker(self, row):
+        from day_trading_setup.executor import executor
+        b = executor.Broker()
+        b.snapshot = lambda syms: {syms[0]: dict(row)}
+        b.stock_price = lambda ticker: 446.17
+        b.stock_now = 455.53
+        return b
+
+    def test_quote_and_fill_in_the_window(self):
+        from day_trading_setup.executor import executor
+        NY = executor.NY
+        pos = {"ticker": "PANW", "strike": 460.0, "right": "C", "expiry": "2026-12-04", "streamer": ".PANW261204C460"}
+        b = self._broker({"bid": 0.0, "ask": 0.2, "iv": 0.79})
+        at = datetime(2026, 12, 3, 9, 36, 39, tzinfo=NY)
+        with mock.patch.object(executor, "now_ny", lambda: at):
+            self.assertEqual(b.quote(pos), (0.0, 0.2, "TastyTrade"))        # was None -> "no quote" skip
+            filled, avg, note = b.fill("BUY", pos, 4)
+        self.assertEqual(filled, 4)
+        self.assertAlmostEqual(avg, 6.45, delta=0.1)
+        self.assertEqual(b.last_adjust["how"], "open: feed volatility")
+        # after the window: the old rules (no bid = no quote)
+        with mock.patch.object(executor, "now_ny", lambda: at.replace(hour=10)):
+            self.assertIsNone(b.quote(pos))
+
+    def test_choose_contract_uses_the_feed_volatility(self):
+        from types import SimpleNamespace
+        from tastytrade.instruments import OptionType
+        from day_trading_setup.executor import executor
+        NY = executor.NY
+        exp = date(2026, 12, 4)
+        strikes = [440.0, 445.0, 450.0, 455.0, 460.0, 465.0, 470.0, 480.0, 490.0, 500.0]
+        chain = {exp: [SimpleNamespace(strike_price=k, option_type=OptionType("C"), streamer_symbol=f".PANW261204C{k:g}") for k in strikes]}
+        # yesterday's closing quotes with PANW at 404.59: all far out of the money, near zero
+        snap = {f".PANW261204C{k:g}": {"bid": 0.0, "ask": 0.2, "iv": 0.79, "delta": 0.02, "open_interest": 500, "volume": 0}
+                for k in strikes}
+        b = SimpleNamespace(chain=lambda tk: chain, snapshot=lambda syms: {s: snap[s] for s in syms},
+                            stock_price=lambda tk: 446.17, nlv=lambda: (100000, "notional"))
+        sig = executor.signals.parse("DTS: LONG PANW @ 455.53 | stop 445.00 | target 476.59 (2R) | OPEN breakout + first 5-min bar | grade A OUTSIDE")
+        pos, why = executor.choose_contract(b, sig, datetime(2026, 12, 3, 9, 35, 7, tzinfo=NY))
+        self.assertIsNone(why)
+        self.assertGreater(abs(pos["delta"]), 0.3)          # priced at 455.53, not at yesterday's 404
+        self.assertGreater(pos["strike"], 455.0)            # at or out of the money

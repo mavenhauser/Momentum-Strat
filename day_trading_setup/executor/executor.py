@@ -42,6 +42,12 @@ log = logging.getLogger("dts")
 
 # ---------------------------------------------------------------- utilities
 
+def opening_window(t):
+    """True from 09:30 until settings.OPEN_STALE_QUOTES_UNTIL, while the delayed option
+    quotes are still the previous session's closing quotes (bug fix 2026-12-04)."""
+    return (9, 30) <= (t.hour, t.minute) < settings.OPEN_STALE_QUOTES_UNTIL
+
+
 def now_ny():
     return datetime.now(NY)
 
@@ -138,6 +144,7 @@ class Broker:
         self.stock_now = None                  # live stock price from the alert being handled (QUOTE_DELAY_ADJUST)
         self.last_adjust = None                # how the last fill's delayed quote was moved to stock_now
         self._stock_then = {}
+        self.last_row = None                   # (streamer symbol, snapshot row) behind the last quote
 
     def connect(self):
         assert_paper_port()
@@ -236,6 +243,12 @@ class Broker:
         stock's delayed price is missing."""
         if not settings.QUOTE_DELAY_ADJUST or not self.stock_now or not q:
             return q
+        row = getattr(self, "last_row", None)
+        if opening_window(now_ny()) and row and row[0] == pos.get("streamer") and row[1].get("iv"):
+            a = estimate.from_vol({**q, "iv": row[1]["iv"]}, self.stock_now, pos["strike"],
+                                  date.fromisoformat(pos["expiry"]), pos["right"], now_ny())
+            if a.get("adjusted"):
+                return a
         then = self.stock_price(pos["ticker"])
         if not then:
             return q
@@ -258,8 +271,12 @@ class Broker:
                         if float(o.strike_price) == pos["strike"] and o.option_type == OptionType(pos["right"])), None)
         if sym:
             q = self.snapshot([sym]).get(sym) or {}
+            self.last_row = (sym, q)
             if q.get("bid") and q.get("ask"):
                 return q["bid"], q["ask"], "TastyTrade"
+            if opening_window(now_ny()) and q.get("ask") and q.get("iv") and self.stock_now:
+                # yesterday's quote of a strike that was far out of the money (Dec 3 PANW 460 call 0.00/0.20)
+                return q.get("bid") or 0.0, q["ask"], "TastyTrade"
         if self.ib:
             bid, ask = self.ib.get_option_bid_ask(pos["expiry_ib"], pos["strike"], pos["right"],
                                                   trading_class=None, symbol=pos["ticker"])
@@ -290,6 +307,8 @@ class Broker:
         if a is not None and a.get("adjusted"):
             self.last_adjust = {"delayed_bid": bid, "delayed_ask": ask, "stock_then": self._stock_then.get(pos["ticker"]),
                                 "stock_now": self.stock_now}
+            if a.get("how"):
+                self.last_adjust.update(how=a["how"], iv=self.last_row[1].get("iv"))
             bid, ask = a["bid"], a["ask"]
         self.last_quote = (bid, ask, src)
         mid = round((bid + ask) / 2, 2)
@@ -364,11 +383,18 @@ def choose_contract(broker, sig, t, expiry=None):
     adjusted = 0
     if settings.QUOTE_DELAY_ADJUST and sig.price:
         then = broker.stock_price(sig.ticker)
-        if then:
-            quotes = {k: estimate.shift_quote(q, then, sig.price, k, expiry, right, t) for k, q in quotes.items()}
-            adjusted = sum(1 for q in quotes.values() if q.get("adjusted"))
-        log.info("sizing quotes for %s moved from the delayed stock price %s to %s (%d of %d strikes)",
-                 sig.ticker, then, sig.price, adjusted, len(quotes))
+        opening = opening_window(t)
+        out = {}
+        for k, q in quotes.items():
+            a = estimate.from_vol(q, sig.price, k, expiry, right, t) if opening else {"adjusted": False}
+            if not a.get("adjusted"):
+                a = estimate.shift_quote(q, then, sig.price, k, expiry, right, t) if then else q
+            out[k] = a
+        quotes = out
+        adjusted = sum(1 for q in quotes.values() if q.get("adjusted"))
+        log.info("sizing quotes for %s moved from the delayed stock price %s to %s (%d of %d strikes%s)",
+                 sig.ticker, then, sig.price, adjusted, len(quotes),
+                 f", {sum(1 for q in quotes.values() if q.get('how'))} from the feed's volatility (opening window)" if opening else "")
     nlv, _ = broker.nlv()
     move = abs(sig.target - sig.price) if sig.target else None
     base = settings.FRIDAY_SWING_SIZE if contracts.swing_entry(t) else contracts.size_fraction(sig.grade)

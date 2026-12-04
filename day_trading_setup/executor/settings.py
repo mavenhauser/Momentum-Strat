@@ -141,6 +141,18 @@ TIME_LIMIT_EARLY_MIN = 5           # a CHECK this many minutes early still count
 # The same estimate prices fills recorded on TradingView alerts and the 2-hour check.
 # Turn OFF once the option quotes are real time (they would then need no adjustment).
 QUOTE_DELAY_ADJUST = True
+# Bug fix 2026-12-04 (user): before OPEN_STALE_QUOTES_UNTIL the delayed feed's option
+# quotes are the previous session's closing quotes (options don't trade before 09:30),
+# while the delayed stock quote is pre-market, so moving them from it missed overnight
+# gaps: Dec 3 PANW gapped +12% and its 460 call still showed Dec 2's 0.00 / 0.20
+# (skipped as "no quote"); ANT (1.64 vs a real 3.46) and JPM (4.62 vs 1.20) were sized on
+# stale prices. In this window each option is priced at the alert's stock price from the
+# feed's own implied volatility (its Greeks event, computed on the pre-market stock
+# price; estimate.from_vol), and a quote with an ask but no bid counts. Tested on the 24
+# opening entries Nov 30-Dec 3 against real 1-minute prices: median error 18% -> 12%,
+# mean 42% -> 16%, more than 50% off 7 -> 0 (moving from the previous close instead:
+# mean 26%, 4 still > 50% off). The journal still re-prices every fill after the close.
+OPEN_STALE_QUOTES_UNTIL = (9, 47)   # delayed quotes reach 09:32 at 09:47
 # Report-only exit tests (user decision, 2026-11-14; nothing is sold, journal notes only,
 # priced from real 1-minute option prices; decide at the Nov 17 review):
 #  - volume fade: before 2R (no sale yet), sell at a 5-minute close when the last
