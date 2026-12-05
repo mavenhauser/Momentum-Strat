@@ -1422,9 +1422,6 @@ class PlainNoteTest(unittest.TestCase):
         self.assertEqual(plain_note("priced at the recorded (delayed) quote"), "priced at the recorded (delayed) quote")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class OpeningQuoteTest(unittest.TestCase):
     """Bug fix 2026-12-04: before 09:47 the delayed option quotes are yesterday's closing
@@ -1497,3 +1494,105 @@ class OpeningQuoteTest(unittest.TestCase):
         self.assertGreater(abs(pos["delta"]), 0.3)          # priced at 455.53, not at yesterday's 404
         self.assertGreater(pos["strike"], 455.0)            # at or out of the money
 
+
+class BugFixesDec5Test(unittest.TestCase):
+    """Bug fixes 2026-12-05 (user), from the deep review."""
+    NY = __import__("zoneinfo").ZoneInfo("America/New_York")
+
+    def _pos(self, **kw):
+        p = {"ticker": "MU", "side": "LONG", "right": "C", "strike": 800.0, "expiry": "2026-12-11", "qty": 4,
+             "open_qty": 4, "trimmed": False, "avg_cost": 6.0, "est_entry": 6.0, "delta": 0.4,
+             "opened_at": "2026-12-07T10:00:00-05:00",
+             "events": [{"t": "2026-12-07T10:00:00-05:00", "action": "BUY 4 @ 6.0", "qty": 4, "price": 6.0}]}
+        p.update(kw)
+        return p
+
+    def test_time_limit_uses_the_real_entry(self):
+        from day_trading_setup.executor import executor
+        pos = self._pos()
+        with mock.patch.object(executor, "real_entry_price", lambda p: 5.0):
+            self.assertEqual(executor.check_entry_price(pos), (5.0, " (real)"))
+        with mock.patch.object(executor, "real_entry_price", lambda p: None):
+            self.assertEqual(executor.check_entry_price(pos), (6.0, " (estimate)"))
+        with mock.patch.object(settings, "EXECUTE", True):
+            self.assertEqual(executor.check_entry_price({**pos, "avg_cost": 5.7}), (5.7, ""))
+        # option now 5.5: below the estimate (6.0, sold before the fix) but above the real 5.0 -> held
+        state = {"positions": {"MU": pos}, "closed": []}
+        broker = types.SimpleNamespace(quote=lambda p: (5.4, 5.6, "TastyTrade"), adjust=lambda p, q: q)
+        closed = []
+        with mock.patch.object(executor, "real_entry_price", lambda p: 5.0), \
+             mock.patch.object(executor, "close_position", lambda b, st, p, t, why, raw: closed.append(why)), \
+             mock.patch.object(executor, "notify", lambda m: None):
+            executor.on_check(broker, state, signals.parse("DTS: CHECK LONG MU @ 795.10 | 2h without 2R | entry 790.00"),
+                              datetime(2026, 12, 7, 12, 0, tzinfo=self.NY))
+        self.assertEqual(closed, [])
+        self.assertIn("entry 5.00 (real)", pos["events"][-1]["action"])
+
+    def test_open_entries_are_priced_for_the_check(self):
+        from day_trading_setup.executor import executor
+        state = {"positions": {"MU": self._pos()}, "closed": []}
+        with mock.patch.object(executor.reprice if hasattr(executor, "reprice") else __import__("day_trading_setup.executor.reprice", fromlist=["x"]),
+                               "reprice_path", lambda m: __import__("pathlib").Path("/nonexistent/x.json")):
+            self.assertEqual(executor._entries_due(state, datetime(2026, 12, 7, 10, 10, tzinfo=self.NY)), [])     # too early
+            self.assertEqual(len(executor._entries_due(state, datetime(2026, 12, 7, 10, 22, tzinfo=self.NY))), 1)
+
+    def test_unfilled_2r_sale_is_not_marked_trimmed(self):
+        from day_trading_setup.executor import executor
+        pos = self._pos()
+        state = {"positions": {"MU": pos}, "closed": []}
+        broker = types.SimpleNamespace(fill=lambda a, p, q: (0, None, "no two-sided quote"), stock_now=760.0)
+        sig = signals.parse("DTS: MU hit 2R target @ 760.00 - take partial, stop to break-even 750.00")
+        with self.assertRaises(RuntimeError):
+            executor.on_target(broker, state, sig, datetime(2026, 12, 7, 10, 30, tzinfo=self.NY))
+        self.assertFalse(pos["trimmed"])
+        self.assertEqual(len(pos["events"]), 1)                 # no "SELL 0" event
+        self.assertEqual(pos["open_qty"], 4)
+
+    def test_incomplete_close_is_retried_every_minute(self):
+        from day_trading_setup.executor import executor
+        pos = self._pos()
+        state = {"positions": {"MU": pos}, "closed": []}
+        fills = [(0, None, "no two-sided quote"), (0, None, "no two-sided quote"), (4, 5.0, "filled")]
+        class B:
+            stock_now, last_quote, last_adjust = None, (4.9, 5.1, "TastyTrade"), None
+            def connect(self): pass
+            def close(self): pass
+            def fill(self, a, p, q): return fills.pop(0)
+        sent = []
+        t = datetime(2026, 12, 7, 11, 0, tzinfo=self.NY)
+        with mock.patch.object(executor, "notify", sent.append), mock.patch.object(executor, "Broker", B):
+            executor.close_position(B(), state, pos, t, "TradingView STOP @ 790", "DTS: EXIT LONG MU (STOP) @ 790")
+            self.assertEqual([x["close"] for x in state["pending"]], ["MU"])
+            self.assertIn("CLOSE INCOMPLETE", sent[-1])
+            n = len(sent)
+            executor.retry_pending(state, datetime(2026, 12, 7, 11, 1, tzinfo=self.NY))    # still no fill
+            self.assertEqual(len(state["pending"]), 1)
+            self.assertEqual(state["pending"][0]["tries"], 1)
+            self.assertEqual(len(sent), n)                                                 # logged, not sent again
+            executor.retry_pending(state, datetime(2026, 12, 7, 11, 2, tzinfo=self.NY))    # sold
+        self.assertEqual(state["pending"], [])
+        self.assertNotIn("MU", state["positions"])
+        self.assertEqual(state["closed"][-1]["close_reason"], "TradingView STOP @ 790")
+
+    def test_qqq_exactly_at_its_open(self):
+        short = signals.parse("DTS: SHORT AVGO @ 349.52 | stop 352.00 | target 344.56 (2R) | ORL breakout + 8 EMA retest"
+                              " | QQQ +0.00% (1h -1.77%) below VWAP | grade A OUTSIDE")
+        self.assertTrue(contracts.with_qqq(short))
+        long_ = signals.parse(short.raw.replace("SHORT", "LONG"))
+        self.assertFalse(contracts.with_qqq(long_))             # below VWAP: still not a long
+
+    def test_next_session_skips_holidays(self):
+        self.assertEqual(contracts.next_session(date(2026, 11, 25)), date(2026, 11, 27))
+        self.assertTrue(contracts.earnings_before_next_session(date(2026, 11, 27), "BMO", date(2026, 11, 25)))
+
+    def test_refresh_confirmed(self):
+        from day_trading_setup.executor import resize, journal
+        p = {**self._pos(), "closed_at": "2026-12-07T11:00:00-05:00", "pnl_confirmed": 29689}
+        state = {"positions": {}, "closed": [p]}
+        with mock.patch.object(journal, "trade_entry", lambda tr, d, l, r: {"pnl_real": -242.0}):
+            self.assertEqual(resize.refresh_confirmed(state, date(2026, 12, 7), {}, []), [("MU", 29689, -242)])
+        self.assertEqual(p["pnl_confirmed"], -242)
+
+
+if __name__ == "__main__":
+    unittest.main()

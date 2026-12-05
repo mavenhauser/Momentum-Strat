@@ -112,6 +112,26 @@ def _redo_confirmed(p, repriced):
         p["pnl_confirmed"] = round(total)
 
 
+def refresh_confirmed(state, day, repriced, lines=None):
+    """Bug fix 2026-12-05: a trade's stored confirmed P&L (pnl_confirmed, set by its RESULT message)
+    was never updated when its fills were priced again later, so the positions file kept wrong
+    figures (GOOGL Dec 2: +$29,689 stored, -$242 in the journal, after the Dec 3 re-pricing fix).
+    Each trade closed on `day` gets the journal's own figure again. Returns [(ticker, old, new)]."""
+    from day_trading_setup.executor import journal
+    lines = journal._log_lines() if lines is None else lines
+    out = []
+    for p in state.get("closed", []):
+        if not p.get("closed_at") or datetime.fromisoformat(p["closed_at"]).astimezone(NY).date() != day:
+            continue
+        if p.get("pnl_confirmed") is None:
+            continue                                # no RESULT yet: confirm_results sets it
+        new = journal.trade_entry(p, day, lines, repriced).get("pnl_real")
+        if new is not None and round(new) != round(p["pnl_confirmed"]):
+            out.append((p["ticker"], p["pnl_confirmed"], round(new)))
+            p["pnl_confirmed"] = round(new)
+    return out
+
+
 def main(argv=None):
     from day_trading_setup.executor import reprice
     ap = argparse.ArgumentParser()
@@ -136,6 +156,7 @@ def main(argv=None):
         fcntl.flock(lock, fcntl.LOCK_EX)    # the executor's lock: no alert lands mid-write
         state = json.loads(settings.DRY_STATE_FILE.read_text())
         out = resize_day(state, day, repriced)
+        out["pnl_refreshed"] = refresh_confirmed(state, day, repriced)
         tmp = settings.DRY_STATE_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(state, indent=2, default=str))
         os.replace(tmp, settings.DRY_STATE_FILE)

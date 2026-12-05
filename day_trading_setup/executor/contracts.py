@@ -228,12 +228,15 @@ def market_momentum(sig) -> bool:
 def with_qqq(sig) -> bool:
     """True if the entry alert's QQQ tag shows the market moving the trade's way: QQQ up
     from the open and above its VWAP for a long, down and below for a short. True without
-    the tag (alerts before v15.0), so a missing tag never blocks a trade."""
+    the tag (alerts before v15.0), so a missing tag never blocks a trade.
+    Bug fix 2026-12-05 (user): QQQ exactly at its open (the tag's +0.00%) counted against both
+    directions, so its VWAP side alone could never let a trade through (3 shorts with QQQ +0.00% below
+    VWAP skipped: AAPL Nov 19, AVGO Dec 2 and Dec 4; Dec 4 AVGO reached its target at 10:21). At the open, VWAP decides."""
     if not sig.qqq:
         return True
     day, _hour, above = sig.qqq
     sgn = 1 if sig.side == "LONG" else -1
-    return sgn * day > 0 and above == (sgn > 0)
+    return sgn * day >= 0 and above == (sgn > 0)
 
 
 def prev_session(day: date) -> date:
@@ -395,9 +398,11 @@ def strong_close_holds(pos, strong, now) -> bool:
 
 
 def next_session(day: date) -> date:
-    """The next weekday after `day` (market holidays not excluded)."""
+    """The next trading day after `day`: weekends and settings.MARKET_HOLIDAYS skipped (bug fix
+    2026-12-05: holidays were not, so a report on the first session after a holiday - e.g. Friday
+    before the open, seen from the Wednesday before Thanksgiving - was not caught)."""
     d = day + timedelta(days=1)
-    while d.weekday() >= 5:
+    while d.weekday() >= 5 or d.isoformat() in settings.MARKET_HOLIDAYS:
         d += timedelta(days=1)
     return d
 

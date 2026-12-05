@@ -287,6 +287,15 @@ class Broker:
     def real_position(self, pos):
         return self.ib.get_option_position(pos["expiry_ib"], pos["strike"], pos["right"], pos["ticker"])
 
+    def held_on_ibkr(self, pos):
+        """(contracts IBKR holds of this option, average price per share), (0, None) if none."""
+        for p in self.ib.ib.positions():
+            c = p.contract
+            if (c.secType == "OPT" and c.symbol == pos["ticker"] and c.lastTradeDateOrContractMonth == pos["expiry_ib"]
+                    and float(c.strike) == float(pos["strike"]) and c.right == pos["right"] and p.position > 0):
+                return int(p.position), round(float(p.avgCost) / float(c.multiplier or 100), 4)
+        return 0, None
+
     def _order(self, action, pos, qty, price):
         place = self.ib.buy_to_open if action == "BUY" else self.ib.sell_to_close
         trade = place(pos["expiry_ib"], pos["strike"], pos["right"], qty, price,
@@ -319,6 +328,11 @@ class Broker:
         if filled < qty:
             q2 = self.quote(pos)
             if q2:
+                # bug fix 2026-12-05: the retry was priced off the raw quote, which on a delayed feed
+                # is ~15 minutes old; it now gets the same live-price adjustment as the first order
+                a2 = self.adjust(pos, {"bid": q2[0], "ask": q2[1], "delta": pos.get("delta")})
+                if a2 is not None and a2.get("adjusted"):
+                    q2 = (a2["bid"], a2["ask"], q2[2])
                 price2 = round(q2[1] if action == "BUY" else q2[0], 2)
                 f2, a2 = self._order(action, pos, qty - filled, price2)
                 total, cost = total + f2, cost + f2 * a2
@@ -557,7 +571,15 @@ def on_entry(broker, state, sig, t):
         return notify(f"{title('SKIPPED')}\n{signal_line(sig)}\nNo quote for <b>{h(describe(pos))}</b>")
     nlv, nlv_src = broker.nlv()
     qty = pos.pop("qty_plan")
-    filled, avg, note = broker.fill("BUY", pos, qty)
+    held = broker.held_on_ibkr(pos) if settings.EXECUTE else (0, None)
+    if held[0] > 0:
+        # bug fix 2026-12-05: an entry retried after an error (3 tries, then the pending list) could
+        # buy a second time if the first order had filled before the error. A contract IBKR already
+        # holds is recorded as this position instead of being bought again.
+        filled, avg = held
+        note = f"already held on IBKR ({filled}, from an earlier attempt): recorded, not bought again"
+    else:
+        filled, avg, note = broker.fill("BUY", pos, qty)
     if not filled:
         skip(state, sig, t, f"order not filled: {note}")
         return notify(f"{title('NOT OPENED')}\n{signal_line(sig)}\n<b>{qty} × {h(describe(pos))}</b> · expiry {expiry_label(pos)}\n\n<i>{h(note)}</i>")
@@ -612,6 +634,8 @@ def _sell(broker, state, pos, qty, t, why, alert_raw):
     if qty <= 0:
         return 0, None, "nothing held on IBKR"
     filled, avg, note = broker.fill("SELL", pos, qty)
+    if not filled:                      # nothing sold: no event (a "SELL 0" would be priced as a fill)
+        return 0, None, note
     stock_px = broker.stock_now if broker.stock_now else contracts.mark_price(pos, state.get("marks"))
     pos["open_qty"] -= filled
     pos["proceeds"] = pos.get("proceeds", 0.0) + filled * (avg or 0.0)
@@ -639,16 +663,17 @@ def on_runner_target(broker, state, sig, t):
     n = contracts.trim_quantity(pos["open_qty"]) or pos["open_qty"]
     label = f"{sig.r_multiple:g}R"
     filled, avg, note = _sell(broker, state, pos, n, t, f"{label} trim", sig.raw)
+    if not filled:
+        # bug fix 2026-12-05: a sale that sold nothing no longer counts as done; the error path
+        # retries it (3 tries, then every minute from the sweep)
+        raise RuntimeError(f"{label} sale of {describe(pos)} not filled: {note}")
     pos["runner_trimmed"] = True
-    if filled:
-        notify(f"{title(f'{label} TARGET HIT')}\n"
-               f"<b>SOLD {filled} × {h(describe(pos))}</b> @ <b>{avg:.2f}</b>\n"
-               + (f"{pos['open_qty']} left, riding the trail (market with the trade)\n\n" if pos["open_qty"] > 0
-                  else "Nothing left: the whole position was sold\n\n") +
-               f"TradingView: {h(sig.ticker)} reached {sig.price}\n"
-               f"<i>{h(note)}</i>")
-    else:
-        notify(f"{title(f'{label} TRIM NOT FILLED')}\n<b>{h(describe(pos))}</b>\nTradingView: {h(sig.ticker)} reached {sig.price}\n\n<i>{h(note)}</i>")
+    notify(f"{title(f'{label} TARGET HIT')}\n"
+           f"<b>SOLD {filled} × {h(describe(pos))}</b> @ <b>{avg:.2f}</b>\n"
+           + (f"{pos['open_qty']} left, riding the trail (market with the trade)\n\n" if pos["open_qty"] > 0
+              else "Nothing left: the whole position was sold\n\n") +
+           f"TradingView: {h(sig.ticker)} reached {sig.price}\n"
+           f"<i>{h(note)}</i>")
     if pos["open_qty"] <= 0:
         _close_record(state, pos, t, f"{label} (fully sold)")
         notify(f"{title('CLOSED')}\n<b>{h(describe(pos))}</b>\nFully sold at {label}\n\n<i>P&amp;L follows once prices are confirmed (about 15 min)</i>")
@@ -668,19 +693,49 @@ def on_target(broker, state, sig, t):
                       f"A single contract isn't split: it rides to the trail, break-even or stop\n\n"
                       f"TradingView: {h(sig.ticker)} reached {sig.price}")
     filled, avg, note = _sell(broker, state, pos, n, t, "2R trim", sig.raw)
+    if not filled:
+        # bug fix 2026-12-05: marking it trimmed made the unsold position a "runner past 2R"
+        # (kept by the protect sale, exempt from the QQQ exit, held overnight). Now it stays a
+        # not-yet-2R trade and the error path retries the sale.
+        raise RuntimeError(f"2R sale of {describe(pos)} not filled: {note}")
     pos["trimmed"] = True
-    if filled:
-        notify(f"{title('2R TARGET HIT')}\n"
-               f"<b>SOLD {filled} × {h(describe(pos))}</b> @ <b>{avg:.2f}</b>\n"
-               + (f"{pos['open_qty']} left, riding to the trail or break-even\n\n" if pos["open_qty"] > 0
-                  else "Nothing left: the whole position was sold\n\n") +
-               f"TradingView: {h(sig.ticker)} reached {sig.price}\n"
-               f"<i>{h(note)}</i>")
-    else:
-        notify(f"{title('2R TRIM NOT FILLED')}\n<b>{h(describe(pos))}</b>\nTradingView: {h(sig.ticker)} reached {sig.price}\n\n<i>{h(note)}</i>")
+    notify(f"{title('2R TARGET HIT')}\n"
+           f"<b>SOLD {filled} × {h(describe(pos))}</b> @ <b>{avg:.2f}</b>\n"
+           + (f"{pos['open_qty']} left, riding to the trail or break-even\n\n" if pos["open_qty"] > 0
+              else "Nothing left: the whole position was sold\n\n") +
+           f"TradingView: {h(sig.ticker)} reached {sig.price}\n"
+           f"<i>{h(note)}</i>")
     if pos["open_qty"] <= 0:
         pnl = _close_record(state, pos, t, "2R (fully sold)")
         notify(f"{title('CLOSED')}\n<b>{h(describe(pos))}</b>\nFully sold at 2R\n\n<i>P&amp;L follows once prices are confirmed (about 15 min)</i>")
+
+
+def real_entry_price(pos):
+    """The entry's real 1-minute price once reprice.py has it (about 21 minutes after the fill:
+    the sweep prices open positions' entries too), else None."""
+    from day_trading_setup.executor import reprice
+    if not pos.get("events"):
+        return None
+    try:
+        done = json.loads(reprice.reprice_path("paper" if settings.EXECUTE else "dry").read_text())
+    except (OSError, ValueError):
+        return None
+    return (done.get(reprice.event_key(pos, pos["events"][0])) or {}).get("true")
+
+
+def check_entry_price(pos):
+    """(price, label) the 2-hour check compares with. Bug fix 2026-12-05 (user): it used the
+    estimate made at the fill (est_entry), never replaced by the real price, so the rule judged one
+    estimate against another (6 of 45 checks Nov 12-Dec 4 would have gone the other way with the
+    real entry: Nov 30 SPCX / AVGO / NVDA, Dec 3 JPM sold; Nov 17 WMT, Nov 30 AMAT held). Now:
+    with real orders the broker's fill price; otherwise the real 1-minute price once known; the
+    estimate only before that."""
+    if settings.EXECUTE:
+        return pos["avg_cost"], ""
+    real = real_entry_price(pos)
+    if real:
+        return real, " (real)"
+    return pos.get("est_entry") or pos["avg_cost"], " (estimate)"
 
 
 def on_check(broker, state, sig, t):
@@ -704,8 +759,8 @@ def on_check(broker, state, sig, t):
         raise RuntimeError(f"no quote for {describe(pos)} at the 2-hour check")
     a = broker.adjust(pos, {"bid": q[0], "ask": q[1], "delta": pos.get("delta")}) or {"bid": q[0], "ask": q[1]}
     now_px = round((a["bid"] + a["ask"]) / 2, 2)
-    entry = pos.get("est_entry") or pos["avg_cost"]
-    line = f"option ≈{now_px:.2f} vs entry {entry:.2f} (stock {sig.price})"
+    entry, of = check_entry_price(pos)
+    line = f"option ≈{now_px:.2f} vs entry {entry:.2f}{of} (stock {sig.price})"
     if now_px < entry:
         why = f"time limit: no 2R in {settings.TIME_LIMIT_MIN // 60} h and the option below its entry ({line})"
         return close_position(broker, state, pos, t, why, sig.raw)
@@ -764,10 +819,27 @@ def on_day_rule(broker, state, sig, t):
            + "; no new entries for the rest of the day")
 
 
+def queue_close(state, pos, t, why, alert_raw):
+    """Bug fix 2026-12-05: a close that sold nothing or only part (no quote, no fill) was reported
+    and then forgotten - only crashes were retried - so the rest stayed open until the 15:56 sweep.
+    It now goes on the pending list and the sweep retries it every minute (retry_pending).
+    One item per position. Returns True if it was added now, False if it was already queued (a
+    retry that still fails is then logged, not sent again)."""
+    pending = state.setdefault("pending", [])
+    if any(x.get("close") == pos["ticker"] and x.get("opened_at") == pos.get("opened_at") for x in pending):
+        return False
+    pending.append({"close": pos["ticker"], "opened_at": pos.get("opened_at"), "why": why,
+                    "raw": alert_raw, "t": t.isoformat(), "tries": 0})
+    return True
+
+
 def close_position(broker, state, pos, t, why, alert_raw):
     filled, avg, note = _sell(broker, state, pos, pos["open_qty"], t, why, alert_raw)
     if pos["open_qty"] > 0:
-        return notify(f"{title('CLOSE INCOMPLETE')}\n<b>{h(describe(pos))}</b>\n<b>{pos['open_qty']} still open</b>\nReason: {h(why)}\n\n<i>{h(note)}</i>")
+        if not queue_close(state, pos, t, why, alert_raw):
+            return log.info("close of %s still incomplete (%d open, retried every minute): %s", pos["ticker"], pos["open_qty"], note)
+        return notify(f"{title('CLOSE INCOMPLETE')}\n<b>{h(describe(pos))}</b>\n<b>{pos['open_qty']} still open</b>\nReason: {h(why)}\n\n<i>{h(note)}</i>"
+                      "\n<i>Retrying the sale every minute.</i>")
     pnl = _close_record(state, pos, t, why)
     price = f"{avg:.2f}" if avg else "-"
     notify(f"{title('CLOSED')}\n"
@@ -798,13 +870,29 @@ def _trims_due(state, t):
 _TRIM = re.compile(r"\((\d+(?:\.\d+)?R) trim\)")
 
 
+def _entries_due(state, t):
+    """Open positions (dry run) whose entry can be priced from 1-minute history but isn't yet, so
+    the 2-hour check can use the real entry price (bug fix 2026-12-05). Each is fetched once: a
+    fill the candles can't price is not retried here (reprice.run's own rules)."""
+    from day_trading_setup.executor import reprice
+    if settings.EXECUTE or not state["positions"]:
+        return []
+    try:
+        done = json.loads(reprice.reprice_path("dry").read_text())
+    except (OSError, ValueError):
+        done = {}
+    return [p for p in state["positions"].values() if p.get("events")
+            and reprice.event_key(p, p["events"][0]) not in done
+            and datetime.fromisoformat(p["events"][0]["t"]) <= t - reprice.READY]
+
+
 def prefetch_results(t):
     """Fetch 1-minute prices for trades due a RESULT message. Network, up to a
     minute, so it runs before the lock: alerts are never held up by it."""
     from day_trading_setup.executor import reprice
     try:
         state = load_state()
-        if _results_due(state, t) or _trims_due(state, t):
+        if _results_due(state, t) or _trims_due(state, t) or _entries_due(state, t):
             reprice.run("paper" if settings.EXECUTE else "dry")
     except Exception as e:
         log.warning("reprice failed, results retried next minute: %s: %s", type(e).__name__, e)
@@ -908,8 +996,13 @@ def retry_pending(state, t):
     pending = state.get("pending") or []
     if not pending:
         return False
+    n0 = len(pending)          # items queue_close adds during this pass are kept at the end
     keep = []
-    for item in pending:
+    for item in pending[:n0]:
+        if item.get("close"):  # a close that sold nothing or only part (bug fix 2026-12-05)
+            if not _retry_close(state, item, t):
+                keep.append(item)
+            continue
         sig = signals.parse(item["raw"])
         if sig.kind == "ENTRY":
             # an entry that failed on a timeout (2026-12-03, ANT Dec 2): retried each minute until
@@ -954,8 +1047,36 @@ def retry_pending(state, t):
             keep.append(item)
         finally:
             broker.close()
-    state["pending"] = keep
+    state["pending"] = keep + pending[n0:]
     return True
+
+
+def _retry_close(state, item, t):
+    """One retry of a queued close. True when it is done (sold, or the position is gone)."""
+    same = lambda: (state["positions"].get(item["close"]) or {}).get("opened_at") == item.get("opened_at")
+    pos = state["positions"].get(item["close"])
+    if not pos or not same() or pos.get("open_qty", 0) <= 0:
+        log.info("pending close of %s dropped: no open position any more", item["close"])
+        return True
+    if not contracts.in_session(t):     # only while the market is open (no sales on overnight quotes)
+        return False
+    broker = Broker()
+    try:
+        broker.connect()
+        broker.stock_now = contracts.mark_price(pos, state.get("marks"))
+        close_position(broker, state, pos, t, item["why"], item.get("raw") or "retry")
+    except Exception as e:
+        log.warning("pending close of %s still failing (%s: %s)", item["close"], type(e).__name__, e)
+    finally:
+        broker.close()
+    if not same():
+        log.info("pending close of %s done on retry %d", item["close"], item["tries"] + 1)
+        return True
+    item["tries"] += 1
+    if item["tries"] == PENDING_GIVE_UP:
+        notify(f"{title('⚠️ EXIT STILL FAILING')}\n<b>{h(describe(pos))}</b>: {pos['open_qty']} still open\n"
+               f"Reason: {h(item['why'])}\n\nTried {item['tries']} times since {h(item['t'][11:16])} ET - check the position by hand.")
+    return False
 
 
 def sweep(broker, state, t):
