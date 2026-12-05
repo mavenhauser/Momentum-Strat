@@ -365,6 +365,26 @@ QQQ_DIRECTION_UNTIL = (10, 30)
 # Replay Oct 14-Nov 27 (32 days, units, all executor exits): +73.0u -> +82.5u, worst day unchanged
 # (-14.5u), green days 14 -> 15; better on 6 days, worse on 5; Nov 27 alone +8.0u (without it +1.5u).
 QQQ_UP_ON_DAY = True
+# No entry with QQQ flat (2026-12-05, user decision, Dec 5 edge review; overrides the Nov 30-Dec 18
+# freeze): an entry is SKIPPED while QQQ is within QQQ_FLAT_PCT of its 09:30 open (the entry alert's
+# QQQ tag), in either direction - no market move to ride. Opening entries (09:35) are exempt: QQQ is
+# flat then by construction, and they made +$4.4k on 19 such trades. Normal entries with QQQ flat,
+# Oct 20-Dec 4: 25 trades -$16.5k at real option prices (Oct 20-Nov 11 -$4.6k on 8, Nov 12-Dec 4
+# -$11.9k on 17), in stock R -8.5R on 44 (both halves negative). From QQQ_FLAT_FROM; None = off.
+QQQ_FLAT_PCT = 0.25
+QQQ_FLAT_FROM = "2026-12-07"
+# Early loser exit (2026-12-05, user decision, Dec 5 edge review; overrides the freeze): a position
+# not yet at 2R and not partly sold whose stock is below LOSER_EXIT_R (stock R from TradingView's
+# entry and stop) at the close of the LOSER_EXIT_BARS-th 5-minute bar after the bar it was bought in
+# is sold at that close (the MARK alert's price). Checked once, at the first MARK from that close
+# (up to 10 minutes late). Oct 20-Dec 4: 48 trades, -34.7R held -> -24.7R sold there (+10.0R; Oct
+# 20-Nov 11 +7.1R, Nov 12-Dec 4 +2.9R), only 5 of the 48 ended green; real 1-minute option prices
+# Nov 12-Dec 4: +$15.3k on 24 sold (Nov 12-23 +$8.0k, Nov 24-Dec 4 +$7.3k), 3 eventual winners cut
+# (worst -$4.6k). From LOSER_EXIT_FROM; LOSER_EXIT False = off.
+LOSER_EXIT = True
+LOSER_EXIT_BARS = 3
+LOSER_EXIT_R = -0.3
+LOSER_EXIT_FROM = "2026-12-07"
 LATE_ENTRY_GRADES = {"A+ OUTSIDE"}
 MOMENTUM_DAY_PCT = 0.5
 MOMENTUM_HOUR_PCT = 0.25

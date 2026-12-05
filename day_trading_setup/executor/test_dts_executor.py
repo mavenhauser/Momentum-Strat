@@ -1594,5 +1594,97 @@ class BugFixesDec5Test(unittest.TestCase):
         self.assertEqual(p["pnl_confirmed"], -242)
 
 
+
+class EdgeRulesDec5Test(unittest.TestCase):
+    """Edge rules 2026-12-05 (user decision, Dec 5 edge review): no entry with QQQ flat, early loser exit."""
+    NY = __import__("zoneinfo").ZoneInfo("America/New_York")
+    ENTRY = "DTS: {side} MU @ 700.00 | stop {stop} | target {tgt} (2R) | ORH breakout + 8 EMA retest | QQQ {q}% (1h +0.10%) {vw} VWAP | grade A inside"
+
+    def _entry(self, side="LONG", q="+0.10", day=7, at=(11, 0), msg=None):
+        from day_trading_setup.executor import executor
+        stop, tgt, vw = ("690.00", "720.00", "above") if side == "LONG" else ("710.00", "680.00", "below")
+        state = {"positions": {}, "closed": []}
+        with mock.patch.object(executor, "notify", lambda *_: None), \
+             mock.patch.object(executor, "off_day_list", lambda *_: False), \
+             mock.patch.object(executor, "choose_contract", lambda *a, **k: (None, "reached contract choice")), \
+             mock.patch.object(executor, "friday_fallback", lambda *a, **k: None):
+            executor.on_entry(None, state, signals.parse(msg or self.ENTRY.format(side=side, stop=stop, tgt=tgt, q=q, vw=vw)),
+                              datetime(2026, 12, day, *at, 2, tzinfo=self.NY))
+        return state["skipped"][-1]["reason"]
+
+    def test_no_entry_with_qqq_flat(self):
+        self.assertIn("QQQ flat: within 0.25% of its open", self._entry("LONG", "+0.10"))
+        self.assertIn("QQQ flat", self._entry("SHORT", "-0.24"))
+        self.assertIn("QQQ flat", self._entry("LONG", "+0.00"))
+        self.assertEqual(self._entry("LONG", "+0.25"), "reached contract choice")
+        self.assertEqual(self._entry("SHORT", "-0.40"), "reached contract choice")
+        self.assertEqual(self._entry("LONG", "+0.10", day=4), "reached contract choice")      # before Dec 7
+        opening = ("DTS: LONG MU @ 700.00 | stop 690.00 | target 720.00 (2R) | OPEN breakout + first 5-min bar, "
+                   "QQQ gap +0.30% | QQQ +0.05% (1h +0.10%) above VWAP | grade B inside")
+        self.assertEqual(self._entry(msg=opening, at=(9, 35)), "reached contract choice")      # opening entries exempt
+
+    def _pos(self, side="LONG", opened="2026-12-07T10:02:30-05:00", **kw):
+        e, stop = (100.0, 99.0) if side == "LONG" else (100.0, 101.0)
+        p = {"ticker": "MU", "side": side, "tv_entry": e, "tv_stop": stop, "qty": 4, "open_qty": 4, "trimmed": False,
+             "size_fraction": 0.025, "opened_at": opened, "events": [{"t": opened, "action": "BUY 4 @ 6.0"}]}
+        p.update(kw)
+        return p
+
+    def _due(self, pos, px, hm, day=7):
+        from day_trading_setup.executor import executor
+        state = {"positions": {"MU": pos}}
+        sig = signals.Signal("MARK", ticker="MU", side=pos["side"], price=px, raw="x")
+        return executor.loser_exit_due(state, sig, datetime(2026, 12, day, *hm, 1, tzinfo=self.NY))
+
+    def test_loser_exit_timing_and_threshold(self):
+        # bought 10:02:30 -> entry bar 10:00, 3rd bar after it closes 10:20
+        p = self._pos()
+        self.assertFalse(self._due(p, 99.5, (10, 15)))              # too early: not checked yet
+        self.assertNotIn("loser_checked", p)
+        self.assertTrue(self._due(p, 99.5, (10, 20)))               # -0.5R at the 10:20 close: sell
+        self.assertNotIn("loser_checked", p)                        # set only once sold (retried if the sale crashes)
+        p = self._pos()
+        self.assertFalse(self._due(p, 99.8, (10, 20)))              # -0.2R: keep, checked once
+        self.assertTrue(p["loser_checked"])
+        self.assertFalse(self._due(p, 99.0, (10, 25)))              # never checked again
+        p = self._pos()
+        self.assertTrue(self._due(p, 99.5, (10, 25)))               # 10:20 MARK missed: the next one decides
+        p = self._pos()
+        self.assertFalse(self._due(p, 99.5, (10, 30)))              # 10 minutes late: lapsed
+        self.assertTrue(p["loser_checked"])
+        self.assertTrue(self._due(self._pos("SHORT"), 100.5, (10, 20)))     # short -0.5R
+        self.assertFalse(self._due(self._pos("SHORT"), 99.5, (10, 20)))     # short +0.5R
+        self.assertFalse(self._due(self._pos(trimmed=True), 99.5, (10, 20)))
+        self.assertFalse(self._due(self._pos(open_qty=2), 99.5, (10, 20)))
+        self.assertFalse(self._due(self._pos(opened="2026-12-04T10:02:30-05:00"), 99.5, (10, 20), day=4))   # before Dec 7
+        self.assertFalse(self._due(self._pos(opened="2026-12-04T15:30:00-05:00"), 99.5, (10, 20)))         # overnight
+
+    def test_mark_alert_sells_the_loser(self):
+        from day_trading_setup.executor import executor
+        state = {"positions": {"MU": self._pos()}, "closed": [], "processed": {}}
+        closed, stock = [], []
+        class FakeBroker:
+            def __init__(self): self.stock_now = None
+            def connect(self): pass
+            def close(self): pass
+        def fake_close(b, st, p, tt, why, raw):
+            closed.append(why); stock.append(b.stock_now); p["open_qty"] = 0; del st["positions"][p["ticker"]]
+        with mock.patch.object(executor, "load_state", lambda: state), mock.patch.object(executor, "save_state", lambda s: None), \
+             mock.patch.object(executor, "Broker", FakeBroker), mock.patch.object(executor, "close_position", fake_close), \
+             mock.patch.object(executor, "notify", lambda m: None), mock.patch.object(executor.settings, "LOCK_FILE", "/tmp/dts_test.lock"), \
+             mock.patch.object(executor.logging, "basicConfig", lambda **k: None), mock.patch.object(executor.logging, "FileHandler", lambda *a, **k: None):
+            executor.main(["--message", "DTS: MARK LONG MU @ 99.40", "--received", "2026-12-07T10:15:02-05:00"])
+            self.assertEqual(closed, [])
+            executor.main(["--message", "DTS: MARK LONG MU @ 99.60", "--received", "2026-12-07T10:20:02-05:00"])
+        self.assertEqual(len(closed), 1)
+        self.assertIn("loser exit: stock -0.40R (99.6) at the 3rd 5-minute close after entry, below -0.3R", closed[0])
+        self.assertEqual(stock, [99.6])
+        self.assertEqual(state["marks"]["MU"]["price"], 99.6)
+
+    def test_journal_label(self):
+        from day_trading_setup.executor import journal
+        self.assertEqual(journal._exit_kind({"action": "SELL 4 @ 1.0 (loser exit: stock -0.40R (99.6) at the 3rd ...)"}), "LOSER EXIT")
+
+
 if __name__ == "__main__":
     unittest.main()

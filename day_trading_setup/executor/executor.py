@@ -469,6 +469,50 @@ def off_day_list(ticker, d):
             and ticker not in (day.get("tickers") or []))
 
 
+def qqq_flat(sig, t, opening):
+    """No entry with QQQ flat (settings.QQQ_FLAT_PCT): QQQ within that % of its open at the
+    entry alert. Opening entries are exempt."""
+    return bool(settings.QQQ_FLAT_PCT and not opening and sig.qqq
+                and t.date().isoformat() >= settings.QQQ_FLAT_FROM
+                and abs(sig.qqq[0]) < settings.QQQ_FLAT_PCT)
+
+
+def loser_exit_due(state, sig, t):
+    """Early loser exit (settings.LOSER_EXIT) on a MARK alert: True if this position is to be sold
+    now. Checked once per position, at the first MARK from the close of the LOSER_EXIT_BARS-th
+    5-minute bar after the entry's bar (up to 10 minutes late, else never). A position at 2R or
+    partly sold is left alone. The flag is set when the check passes or lapses; a sale sets it in
+    on_loser_exit, so a sale that crashes is checked again at the next MARK."""
+    pos = state["positions"].get(sig.ticker)
+    if (not settings.LOSER_EXIT or not pos or pos.get("loser_checked") or pos.get("trimmed")
+            or pos.get("open_qty") != pos.get("qty") or t.date().isoformat() < settings.LOSER_EXIT_FROM
+            or sig.price is None or not pos.get("opened_at")):
+        return False
+    opened = datetime.fromisoformat(pos["opened_at"]).astimezone(t.tzinfo)
+    b0 = opened.replace(second=0, microsecond=0) - timedelta(minutes=opened.minute % 5)
+    due = b0 + timedelta(minutes=5 * (settings.LOSER_EXIT_BARS + 1))
+    if t < due:
+        return False
+    r = contracts._stock_r(pos, sig.price)
+    if t >= due + timedelta(minutes=10) or r >= settings.LOSER_EXIT_R:
+        pos["loser_checked"] = True
+        return False
+    return True
+
+
+def on_loser_exit(broker, state, sig, t):
+    pos = state["positions"].get(sig.ticker)
+    if not pos:
+        return
+    r = contracts._stock_r(pos, sig.price)
+    n = settings.LOSER_EXIT_BARS
+    nth = f"{n}{ {1: 'st', 2: 'nd', 3: 'rd'}.get(n, 'th') }"
+    why = (f"loser exit: stock {r:+.2f}R ({sig.price:g}) at the {nth} 5-minute close "
+           f"after entry, below {settings.LOSER_EXIT_R:g}R")
+    close_position(broker, state, pos, t, why, sig.raw)
+    pos["loser_checked"] = True
+
+
 def on_entry(broker, state, sig, t):
     hm = (t.hour, t.minute)
     if t.weekday() >= 5 or not (settings.ENTRY_START <= hm < settings.ENTRY_END):
@@ -513,6 +557,10 @@ def on_entry(broker, state, sig, t):
             and (1 if sig.side == "LONG" else -1) * sig.qqq[0] < 0):
         why = (f"QQQ is {'below' if sig.side == 'LONG' else 'above'} its open ({qqq_line(sig)}): "
                f"the QQQ early exit would sell it at the next 5-minute close")
+        skip(state, sig, t, why)
+        return notify(f"{title('SKIPPED')}\n{signal_line(sig)}\n\n<b>{h(why)}</b>")
+    if qqq_flat(sig, t, opening):
+        why = f"QQQ flat: within {settings.QQQ_FLAT_PCT:g}% of its open ({qqq_line(sig)})"
         skip(state, sig, t, why)
         return notify(f"{title('SKIPPED')}\n{signal_line(sig)}\n\n<b>{h(why)}</b>")
     late = None
@@ -1191,7 +1239,11 @@ def main(argv=None):
             if sig.ticker not in state["positions"]:
                 return 0                           # TradingView holds a trade the executor skipped: nothing to do
             state.setdefault("marks", {})[sig.ticker] = {"t": t.isoformat(), "price": sig.price}
-            if not check_day_rules(state, t):
+            if check_day_rules(state, t):
+                pass                               # on_day_rule sells (this position too)
+            elif loser_exit_due(state, sig, t):
+                sig = signals.Signal("LOSER", ticker=sig.ticker, price=sig.price, raw=sig.raw)
+            else:
                 save_state(state)
                 return 0
         if sig.kind == "QQQBAR":                   # every 5-minute close; connect only when it sells something
@@ -1223,7 +1275,7 @@ def main(argv=None):
                 broker.connect()
                 broker.stock_now = sig.price if sig.kind not in ("QQQBAR", "MARK") else None   # one price for many stocks
                 {"ENTRY": on_entry, "TARGET": on_target, "EXIT": on_exit, "CHECK": on_check,
-                 "QQQBAR": on_qqq_bar, "MARK": on_day_rule}[sig.kind](broker, state, sig, t)
+                 "QQQBAR": on_qqq_bar, "MARK": on_day_rule, "LOSER": on_loser_exit}[sig.kind](broker, state, sig, t)
                 err = None
                 break
             except Exception as e:
