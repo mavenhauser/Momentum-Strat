@@ -1630,11 +1630,16 @@ class EdgeRulesDec5Test(unittest.TestCase):
         p.update(kw)
         return p
 
-    def _due(self, pos, px, hm, day=7):
+    def _due(self, pos, px, hm, day=7, on=True):
         from day_trading_setup.executor import executor
         state = {"positions": {"MU": pos}}
         sig = signals.Signal("MARK", ticker="MU", side=pos["side"], price=px, raw="x")
-        return executor.loser_exit_due(state, sig, datetime(2026, 12, day, *hm, 1, tzinfo=self.NY))
+        with mock.patch.object(settings, "LOSER_EXIT", on):
+            return executor.loser_exit_due(state, sig, datetime(2026, 12, day, *hm, 1, tzinfo=self.NY))
+
+    def test_loser_exit_is_off(self):
+        self.assertFalse(settings.LOSER_EXIT)             # switched off Dec 5 after the audit
+        self.assertFalse(self._due(self._pos(), 99.0, (10, 20), on=False))
 
     def test_loser_exit_timing_and_threshold(self):
         # bought 10:02:30 -> entry bar 10:00, 3rd bar after it closes 10:20
@@ -1672,7 +1677,8 @@ class EdgeRulesDec5Test(unittest.TestCase):
         with mock.patch.object(executor, "load_state", lambda: state), mock.patch.object(executor, "save_state", lambda s: None), \
              mock.patch.object(executor, "Broker", FakeBroker), mock.patch.object(executor, "close_position", fake_close), \
              mock.patch.object(executor, "notify", lambda m: None), mock.patch.object(executor.settings, "LOCK_FILE", "/tmp/dts_test.lock"), \
-             mock.patch.object(executor.logging, "basicConfig", lambda **k: None), mock.patch.object(executor.logging, "FileHandler", lambda *a, **k: None):
+             mock.patch.object(executor.logging, "basicConfig", lambda **k: None), mock.patch.object(executor.logging, "FileHandler", lambda *a, **k: None), \
+             mock.patch.object(settings, "LOSER_EXIT", True):
             executor.main(["--message", "DTS: MARK LONG MU @ 99.40", "--received", "2026-12-07T10:15:02-05:00"])
             self.assertEqual(closed, [])
             executor.main(["--message", "DTS: MARK LONG MU @ 99.60", "--received", "2026-12-07T10:20:02-05:00"])

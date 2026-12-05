@@ -368,20 +368,23 @@ QQQ_UP_ON_DAY = True
 # No entry with QQQ flat (2026-12-05, user decision, Dec 5 edge review; overrides the Nov 30-Dec 18
 # freeze): an entry is SKIPPED while QQQ is within QQQ_FLAT_PCT of its 09:30 open (the entry alert's
 # QQQ tag), in either direction - no market move to ride. Opening entries (09:35) are exempt: QQQ is
-# flat then by construction, and they made +$4.4k on 19 such trades. Normal entries with QQQ flat,
-# Oct 20-Dec 4: 25 trades -$16.5k at real option prices (Oct 20-Nov 11 -$4.6k on 8, Nov 12-Dec 4
-# -$11.9k on 17), in stock R -8.5R on 44 (both halves negative). From QQQ_FLAT_FROM; None = off.
+# flat then by construction (19 such trades +0.6R, +$2.2k). Evidence (audited Dec 5, journal prices):
+# normal entries with QQQ flat Oct 22-Dec 4: 25 trades -9.6R, -$8.3k, 4 winners; 9 of them the
+# current rules already skip (QQQ against the trade), so the rule adds 16 skips: -6.5R, -$7.0k,
+# 2 winners (-0.40R/trade, t -2.8); under the exact current entry rules (Nov 30-Dec 4) 9 trades
+# -0.4R, -$2.0k. Chosen from the same data, so Dec 7-18 is its real test. QQQ_FLAT_PCT None = off.
 QQQ_FLAT_PCT = 0.25
 QQQ_FLAT_FROM = "2026-12-07"
-# Early loser exit (2026-12-05, user decision, Dec 5 edge review; overrides the freeze): a position
-# not yet at 2R and not partly sold whose stock is below LOSER_EXIT_R (stock R from TradingView's
-# entry and stop) at the close of the LOSER_EXIT_BARS-th 5-minute bar after the bar it was bought in
-# is sold at that close (the MARK alert's price). Checked once, at the first MARK from that close
-# (up to 10 minutes late). Oct 20-Dec 4: 48 trades, -34.7R held -> -24.7R sold there (+10.0R; Oct
-# 20-Nov 11 +7.1R, Nov 12-Dec 4 +2.9R), only 5 of the 48 ended green; real 1-minute option prices
-# Nov 12-Dec 4: +$15.3k on 24 sold (Nov 12-23 +$8.0k, Nov 24-Dec 4 +$7.3k), 3 eventual winners cut
-# (worst -$4.6k). From LOSER_EXIT_FROM; LOSER_EXIT False = off.
-LOSER_EXIT = True
+# Early loser exit (built Dec 5, SWITCHED OFF the same day before going live, after the audit):
+# a position not yet at 2R and not partly sold whose stock is below LOSER_EXIT_R (stock R from
+# TradingView's entry and stop) at the close of the LOSER_EXIT_BARS-th 5-minute bar after the bar it
+# was bought in would be sold at that close (the MARK alert's price), checked once.
+# Audit Dec 5: Oct 20-Dec 4 in stock R 46 trades +10.4R (t 2.5), but +7.7R of it Oct 20-Nov 11,
+# before the QQQ-open exit and the 2-hour limit; under the current exits (Nov 25-Dec 4) 8 trades
+# -1.8R. At real option prices (Nov 12-Dec 4, 24 trades) +$1.2k, 95% range -$8.3k..+$8.7k: no edge
+# in dollars. (The +$15.3k first reported came from a research-script bug that counted each trade's
+# P&L twice.) Kept in the code for a re-test on more data.
+LOSER_EXIT = False
 LOSER_EXIT_BARS = 3
 LOSER_EXIT_R = -0.3
 LOSER_EXIT_FROM = "2026-12-07"
