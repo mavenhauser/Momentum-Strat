@@ -1692,5 +1692,36 @@ class EdgeRulesDec5Test(unittest.TestCase):
         self.assertEqual(journal._exit_kind({"action": "SELL 4 @ 1.0 (loser exit: stock -0.40R (99.6) at the 3rd ...)"}), "LOSER EXIT")
 
 
+
+class QuoteRecorderTest(unittest.TestCase):
+    """2026-12-21: the side quote recorder follows QQQ, open positions and contracts filled in
+    the last FOLLOW_MIN minutes, and writes one line per changed quote."""
+
+    def test_wanted_symbols(self):
+        import tempfile, pathlib
+        from day_trading_setup.executor import quote_recorder as qr
+        now = datetime(2026, 12, 21, 10, 30, tzinfo=qr.NY)
+        st = {"positions": {"a": {"streamer": ".NVDA261224C185", "events": []}},
+              "closed": [{"ticker": "AAPL", "expiry": "2026-12-24", "right": "C", "strike": 275.0,
+                          "events": [{"t": "2026-12-21T10:10:00-05:00", "action": "SELL 4 @ 1.00 (stop)"}]},
+                         {"streamer": ".MU261224P90", "events": [{"t": "2026-12-21T09:40:00-05:00", "action": "SELL 2 @ 1.0"}]}]}
+        with tempfile.TemporaryDirectory() as d:
+            f = pathlib.Path(d) / "pos.json"; f.write_text(json.dumps(st))
+            with mock.patch.object(qr, "state_file", return_value=f):
+                self.assertEqual(qr.wanted(now), {"QQQ", ".NVDA261224C185", ".AAPL261224C275"})
+
+    def test_flush_writes_changes_only(self):
+        import tempfile, pathlib
+        from day_trading_setup.executor import quote_recorder as qr
+        now = datetime(2026, 12, 21, 10, 30, tzinfo=qr.NY)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(qr, "QUOTE_DIR", pathlib.Path(d)):
+            last = {}
+            qr.flush({"QQQ": (1.0, 1.1, 5, 5)}, last, now)
+            qr.flush({"QQQ": (1.0, 1.1, 5, 5)}, last, now)          # unchanged: not written again
+            rows = (pathlib.Path(d) / "2026-12-21.jsonl").read_text().splitlines()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(json.loads(rows[0])["a"], 1.1)
+
+
 if __name__ == "__main__":
     unittest.main()
