@@ -960,6 +960,23 @@ class TimeLimitLiveTest(unittest.TestCase):
             self.assertEqual(self._run(5.5), ([], []))
         self.assertEqual(self._run(5.5, at=(11, 56))[0][:1] and "sold", "sold")   # 4 minutes early (entry inside its bar) still counts
 
+    def test_opening_entry_check_at_1130_counts(self):
+        # Dec 18 LRCX: filled 09:35:10, CHECK at the 11:30 close (114.96 min) was dropped at 115
+        NY = self.NY
+        from day_trading_setup.executor import executor
+        pos = {"ticker": "MU", "side": "LONG", "right": "C", "strike": 800.0, "expiry": "2026-11-20", "qty": 4,
+               "open_qty": 4, "trimmed": False, "avg_cost": 6.0, "est_entry": 6.0,
+               "opened_at": "2026-11-16T09:35:10-05:00", "events": [], "delta": 0.4}
+        state = {"positions": {"MU": pos}, "closed": []}
+        broker = types.SimpleNamespace(quote=lambda p: (5.4, 5.6, "TastyTrade"), adjust=lambda p, q: q)
+        closed = []
+        with mock.patch.object(executor, "close_position", lambda b, st, p, t, why, raw: closed.append(why)), \
+             mock.patch.object(executor, "notify", lambda *_: None):
+            executor.on_check(broker, state, signals.parse("DTS: CHECK LONG MU @ 795.10 | 2h without 2R | entry 790.00"),
+                              datetime(2026, 11, 16, 11, 30, 7, tzinfo=NY))
+        self.assertEqual(len(closed), 1)
+        self.assertIn("time limit", closed[0])
+
     def test_parse_backfill_and_report_test_stops(self):
         from day_trading_setup.executor import backfill, reprice
         sig = signals.parse("DTS: CHECK SHORT AMD @ 548.22 | 2h without 2R | entry 551.00")

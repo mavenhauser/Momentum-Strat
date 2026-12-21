@@ -129,7 +129,12 @@ TIME_LIMIT_TEST_FROM = "2026-11-12"
 # stock-only version (stock on the wrong side of entry) was about flat (-$0.3k), so the
 # option price is what decides. The report-only test stops on this date.
 TIME_LIMIT_LIVE_FROM = "2026-11-16"
-TIME_LIMIT_EARLY_MIN = 5           # a CHECK this many minutes early still counts (entry inside its 5-min bar)
+# A CHECK this many minutes early still counts. TradingView counts the 2 hours from the entry
+# bar's open (a 09:35 entry: CHECK at the 11:30 close), the executor from its fill a few seconds
+# after 09:35, so at 5 a 09:35 entry was under 115 minutes old and its CHECK was dropped (4 times
+# Dec 2-18; Dec 18 LRCX held to -$2,040 instead of about -$1,050). 10 from 2026-12-21 (A1, user
+# decision Dec 21, Dec 19 review).
+TIME_LIMIT_EARLY_MIN = 10
 # Sizing from delayed quotes (user decision, 2026-11-14). This account's option quotes are
 # ~15 minutes old, so in a fast market the executor bought 2-3.5x its budget (AMD Nov 13:
 # quote 1.98 vs 7.28 traded -> 17 contracts on a $3,500 budget that buys 4). Each delayed
