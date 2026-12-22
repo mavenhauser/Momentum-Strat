@@ -1740,5 +1740,47 @@ class QuoteRecorderTest(unittest.TestCase):
             self.assertEqual(json.loads(rows[0])["a"], 1.1)
 
 
+class ReversalReportTest(unittest.TestCase):
+    """The report-only QQQ reversal test (2026-12-22)."""
+
+    def bars(self, closes, op=100.0):
+        out, prev = [], op
+        for i, c in enumerate(closes):
+            m = 9 * 60 + 35 + 5 * i
+            out.append((f"{m // 60:02d}:{m % 60:02d}", prev, max(prev, c) + 0.01, min(prev, c) - 0.01, c, 1000.0))
+            prev = c
+        return out
+
+    def states(self, closes):
+        from day_trading_setup.executor import reversal_report as rr
+        return rr, rr.reversal_states(self.bars(closes), adr=2.0)
+
+    DROP_THEN_UP = [99.8, 99.6, 99.4, 99.2, 99.0, 99.1, 99.2, 99.3, 99.85]
+
+    def test_turn_up_needs_the_breakout_bar(self):
+        rr, st = self.states(self.DROP_THEN_UP)
+        self.assertEqual([s[1] for s in st], [0] * 8 + [1])
+        self.assertEqual(rr.turns(st), [dict(t="10:15", turn="up", qqq_pct=-0.15)])
+
+    def test_turn_down_is_the_mirror(self):
+        rr, st = self.states([200 - c for c in self.DROP_THEN_UP])
+        self.assertEqual(st[-1][1], -1)
+
+    def test_new_low_cancels_and_small_drop_never_counts(self):
+        _, st = self.states(self.DROP_THEN_UP + [98.5])
+        self.assertEqual(st[-1][1], 0)
+        _, st = self.states([99.95, 99.9, 99.85, 99.8, 99.8, 99.8, 99.85, 99.95])     # under 0.15 x ADR 2.0
+        self.assertEqual({s[1] for s in st}, {0})
+
+    def test_only_signals_blocked_by_qqq_alone_and_after_the_turn(self):
+        rr, st = self.states(self.DROP_THEN_UP)
+        q = "QQQ below its open (-0.15%)"
+        sig = lambda tk, at, why, side="LONG", pnl=100: dict(ticker=tk, side=side, opened=at, blocked_by=why, pnl=pnl)
+        rows = rr.admitted([sig("OK", "10:16", [q]), sig("EARLY", "10:14", [q]), sig("OTHER", "10:16", [q, "QQQ flat (-0.15%)"]),
+                            sig("FREE", "10:16", []), sig("SHORT", "10:16", [q], side="SHORT"), sig("NOPX", "10:16", [q], pnl=None)], st)
+        self.assertEqual([r["ticker"] for r in rows], ["OK"])
+        self.assertIn("total $+100", rr.note(rr.turns(st), rows))
+
+
 if __name__ == "__main__":
     unittest.main()
