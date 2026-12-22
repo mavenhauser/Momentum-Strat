@@ -1782,5 +1782,58 @@ class ReversalReportTest(unittest.TestCase):
         self.assertIn("total $+100", rr.note(rr.turns(st), rows))
 
 
+class ReversalLiveTest(unittest.TestCase):
+    """The live reversal tracker (2026-12-22): watches only."""
+    NY = ReversalReportTest.NY if hasattr(ReversalReportTest, "NY") else __import__("zoneinfo").ZoneInfo("America/New_York")
+
+    def setUp(self):
+        import tempfile, pathlib
+        from day_trading_setup.executor import reversal_live
+        self.rl, tmp = reversal_live, tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = mock.patch.object(reversal_live, "FOLDER", pathlib.Path(tmp.name))
+        p.start(); self.addCleanup(p.stop)
+
+    def feed(self, state, bars):
+        for hm, _, h, l, c, _ in bars:
+            sig = signals.parse(f"DTS: QQQ 5M CLOSE {c:.2f} | open 100.00 | bar {hm} | high {h:.2f} | low {l:.2f} | VWAP 99.50 | range20 2.00")
+            self.rl.on_bar(state, sig, datetime(2026, 12, 22, int(hm[:2]), int(hm[3:]), 2, tzinfo=self.NY))
+
+    def test_message_keeps_the_early_exit_fields(self):
+        s = signals.parse("DTS: QQQ 5M CLOSE 650.12 | open 640.05 | bar 10:50 | high 650.40 | low 649.10 | VWAP 645.33 | range20 8.12")
+        self.assertEqual((s.kind, s.ticker, s.price, s.stop), ("QQQBAR", "QQQ", 650.12, 640.05))
+        self.assertEqual(s.bar, ("10:50", 650.40, 649.10, 645.33, 8.12))
+        self.assertIsNone(signals.parse("DTS: QQQ 5M CLOSE 650.12 | open 640.05").bar)
+
+    def test_turn_and_skipped_signal_in_either_arrival_order(self):
+        bars = ReversalReportTest().bars(ReversalReportTest.DROP_THEN_UP)
+        sig = signals.Signal("ENTRY", ticker="PLTR", side="LONG", price=10.0, stop=9.0)
+        at = datetime(2026, 12, 22, 10, 15, 1, tzinfo=self.NY)
+        for signal_first in (True, False):
+            state = {}
+            self.feed(state, bars[:-1])
+            if signal_first:
+                self.rl.on_blocked(state, sig, at, False)
+            self.feed(state, bars[-1:])
+            if not signal_first:
+                self.rl.on_blocked(state, sig, at, False)
+            d = self.rl.load("2026-12-22")
+            self.assertEqual([(x["t"], x["turn"]) for x in d["turns"]], [("10:15", "up")])
+            self.assertEqual([x["ticker"] for x in d["let_in"]], ["PLTR"])
+            self.assertEqual(d["missing"], 0)
+        self.rl.on_blocked(state, signals.Signal("ENTRY", ticker="AMD", side="LONG", price=10.0, stop=9.0), at, True)   # QQQ flat blocks it too
+        self.assertEqual([x["ticker"] for x in self.rl.load("2026-12-22")["let_in"]], ["PLTR"])
+
+    def test_missing_bars_are_counted_and_repeats_ignored(self):
+        bars, state = ReversalReportTest().bars(ReversalReportTest.DROP_THEN_UP), {}
+        self.feed(state, bars[:2] + bars[4:] + bars[-1:])
+        self.assertEqual((state["reversal"]["missing"], len(state["reversal"]["bars"])), (2, 7))
+
+    def test_a_tracker_error_never_reaches_the_alert(self):
+        from day_trading_setup.executor import executor
+        with mock.patch.object(self.rl, "on_bar", side_effect=RuntimeError("boom")):
+            executor.track_reversal("on_bar", {}, None, None)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -33,9 +33,10 @@ ADR_DAYS = 20
 SIGNALS = settings.STATE_DIR.parent / "research" / "asif" / "out"
 
 
-def reversal_states(bars, adr):
+def reversal_states(bars, adr, vwaps=None):
     """bars: one day's [(close time "HH:MM", o, h, l, c, v)] in order. Returns [(close time, state,
-    % from the open)] with state 1 (turned up), -1 (turned down) or 0, from completed bars only."""
+    % from the open)] with state 1 (turned up), -1 (turned down) or 0, from completed bars only.
+    vwaps: each bar's VWAP when it is already known (the live alert); else it is built from the bars."""
     out, state, pv, vol = [], 0, 0.0, 0.0
     if not bars:
         return out
@@ -43,7 +44,7 @@ def reversal_states(bars, adr):
     for i, (hm, _, h, l, c, v) in enumerate(bars):
         pv += (h + l + c) / 3 * v
         vol += v
-        vwap = pv / vol if vol else c
+        vwap = vwaps[i] if vwaps else pv / vol if vol else c
         if (state == 1 and l < lo) or (state == -1 and h > hi):
             state = 0
         lo, hi = min(lo, l), max(hi, h)
@@ -134,6 +135,11 @@ def main(argv=None):
         doc = build(day, days)
         (d / f"{doc['date']}.json").write_text(json.dumps(doc, indent=1))
         print(doc["date"], doc["note"])
+        live = json.loads(p.read_text()) if (p := settings.STATE_DIR / "reversal_live" / f"{doc['date']}.json").exists() else None
+        if live:
+            key = lambda xs: [(x["t"], x["turn"]) for x in xs]
+            print("  live tracker:", "same turns" if key(live["turns"]) == key(doc["turns"]) else f"DIFFERENT turns: {key(live['turns'])}",
+                  f"({live['missing']} QQQ bars not received)" if live.get("missing") else "")
     done = [json.loads(p.read_text()) for p in sorted(d.glob("*.json"))]
     print(f"Running total: {len(done)} days, {sum(len(x['admitted']) for x in done)} trades, ${sum(x['pnl'] for x in done):+,.0f}")
 

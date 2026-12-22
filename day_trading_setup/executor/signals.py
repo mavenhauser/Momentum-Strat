@@ -14,7 +14,7 @@ day_trading_setup/pine/dts_3_entry_signals.pine:
   DTS: SHORT MU @ 731.20 | stop 738.90 | target 715.80 (2R) | ORL breakout + VWAP band retest | trend day | QQQ ... | grade A+ OUTSIDE   (v19.0 trend-day entry; parsed as ENTRY)
   DTS: CHECK LONG MU @ 795.10 | 2h without 2R | entry 790.00   (v20.0: the time limit's 2-hour check, live price)
   DTS: MARK LONG NVDA @ 180.12                (v23.0: every 5-minute close while the trade is open; day rules)
-  DTS: QQQ 5M CLOSE 650.12 | open 640.05      (DTS QQQ Open alert on QQQ, every 5-minute close; 2026-11-24: the early exit)
+  DTS: QQQ 5M CLOSE 650.12 | open 640.05 | bar 10:50 | high 650.40 | low 649.10 | VWAP 645.33 | range20 8.12      (DTS QQQ Open alert on QQQ, every 5-minute close; 2026-11-24: the early exit)
 """
 import re
 from dataclasses import dataclass, field
@@ -34,6 +34,7 @@ _APLUS = re.compile(rf"^DTS: A\+ OUTSIDE (LONG|SHORT) {_TICK} @ {_NUM}")
 _STRONG = re.compile(rf"^DTS: STRONG CLOSE (LONG|SHORT) {_TICK} @ {_NUM}")   # since v14.0 (2026-10-26)
 _CHECK = re.compile(rf"^DTS: CHECK (LONG|SHORT) {_TICK} @ {_NUM}")
 _MARK = re.compile(rf"^DTS: MARK (LONG|SHORT) {_TICK} @ {_NUM}")   # v23.0 (2026-11-26): live price of an open trade
+_QQQMORE = re.compile(rf"\| bar (\d\d:\d\d) \| high {_NUM} \| low {_NUM} \| VWAP {_NUM} \| range20 {_NUM}")   # script v1.1 (2026-12-22): the reversal tracker
 _QQQBAR = re.compile(rf"^DTS: QQQ 5M CLOSE {_NUM} \| open {_NUM}")   # 2026-11-24: QQQ back through its open   # since v20.0 (2026-11-14): 2-hour time-limit check
 
 
@@ -55,6 +56,7 @@ class Signal:
     grade: Optional[str] = None    # entry's setup grade: "A+ OUTSIDE", "A inside", ... (None before v6.0)
     chop: Optional[int] = None     # QQQ VWAP crosses when the market was flagged choppy (None = not choppy)
     qqq: Optional[tuple] = None    # (% from the open, % over the last hour, above VWAP?) at the entry (None before v15.0)
+    bar: Optional[tuple] = None    # QQQBAR since script v1.1: (close time "HH:MM", high, low, VWAP, 20-day average range)
     raw: str = field(default="", repr=False)
 
 
@@ -86,7 +88,9 @@ def parse(message: str) -> Signal:
         return Signal("MARK", ticker=m.group(2), side=m.group(1), price=_f(m.group(3)), raw=text)
     m = _QQQBAR.match(text)
     if m:                              # price = QQQ's 5-minute close, stop = QQQ's 09:30 open
-        return Signal("QQQBAR", ticker="QQQ", price=_f(m.group(1)), stop=_f(m.group(2)), raw=text)
+        x = _QQQMORE.search(text)
+        return Signal("QQQBAR", ticker="QQQ", price=_f(m.group(1)), stop=_f(m.group(2)),
+                      bar=(x.group(1), *(_f(x.group(i)) for i in range(2, 6))) if x else None, raw=text)
     m = _APLUS.match(text)
     if m:
         return Signal("APLUS", ticker=m.group(2), side=m.group(1), price=_f(m.group(3)), raw=text)

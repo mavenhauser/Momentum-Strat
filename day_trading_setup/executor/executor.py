@@ -551,6 +551,7 @@ def on_entry(broker, state, sig, t):
             u = settings.QQQ_DIRECTION_UNTIL
             why = f"before {u[0]}:{u[1]:02d} only trades in the direction of QQQ ({qqq_line(sig)})"
             skip(state, sig, t, why)
+            track_reversal("on_blocked", state, sig, t, qqq_flat(sig, t, opening))
             return notify(f"{title('SKIPPED')}\n{signal_line(sig)}\n\n<b>{h(why)}</b>")
     if (not opening and settings.NO_ENTRY_WHEN_QQQ_EXIT_DUE and settings.QQQ_OPEN_EXIT and sig.qqq
             and (not settings.QQQ_DIRECTION_UNTIL or hm >= settings.QQQ_DIRECTION_UNTIL)
@@ -558,6 +559,7 @@ def on_entry(broker, state, sig, t):
         why = (f"QQQ is {'below' if sig.side == 'LONG' else 'above'} its open ({qqq_line(sig)}): "
                f"the QQQ early exit would sell it at the next 5-minute close")
         skip(state, sig, t, why)
+        track_reversal("on_blocked", state, sig, t, qqq_flat(sig, t, opening))
         return notify(f"{title('SKIPPED')}\n{signal_line(sig)}\n\n<b>{h(why)}</b>")
     if qqq_flat(sig, t, opening):
         why = f"QQQ flat: within {settings.QQQ_FLAT_PCT:g}% of its open ({qqq_line(sig)})"
@@ -815,6 +817,16 @@ def on_check(broker, state, sig, t):
     pos["events"].append({"t": t.isoformat(), "alert": sig.raw, "action": f"HOLD at the 2-hour check ({line})"})
     notify(f"{title('2-HOUR CHECK')}\n<b>Holding {pos['open_qty']} × {h(describe(pos))}</b>\n"
            f"No 2R yet, but the option is not below its entry: {h(line)}")
+
+
+def track_reversal(step, *args):
+    """The live reversal tracker (2026-12-22) only watches: whatever goes wrong in it is logged
+    and never reaches the alert being handled."""
+    try:
+        from day_trading_setup.executor import reversal_live
+        getattr(reversal_live, step)(*args)
+    except Exception as e:
+        log.warning("reversal tracker failed (%s): %s: %s", step, type(e).__name__, e)
 
 
 def qqq_exits_due(state, sig, t):
@@ -1253,6 +1265,7 @@ def main(argv=None):
             qc[t.date().isoformat()] = {"t": t.isoformat(), "close": sig.price}
             for old_day in sorted(qc)[:-10]:
                 del qc[old_day]
+            track_reversal("on_bar", state, sig, t)
             # the day rules run on this bar too: it arrives every 5 minutes even with nothing open
             # (MARK alerts only come while a position is), so a closed-out -4u day is still stopped
             if check_day_rules(state, t):

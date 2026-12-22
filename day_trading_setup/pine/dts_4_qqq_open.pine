@@ -1,19 +1,31 @@
 // This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
-// DTS QQQ Open - v1.0 (2026-11-24)
+// DTS QQQ Open - v1.1 (2026-12-22)
 // For the executor's early exit (user decision 2026-11-24, Nov 16-20 review): on QQQ, 5-minute
 // chart, regular session. Every confirmed 5-minute bar sends its close and QQQ's 09:30 open:
-//   DTS: QQQ 5M CLOSE 650.12 | open 640.05
+//   DTS: QQQ 5M CLOSE 650.12 | open 640.05 | bar 10:50 | high 650.40 | low 649.10 | VWAP 645.33 | range20 8.12
 // The executor sells each position opened that day that has not reached 2R once a close is
 // back through the open against it (below for a long, above for a short).
-// One alert on NASDAQ:QQQ, 5 minutes, "Any alert() function call", webhook to the receiver.
+// v1.1: the bar's close time (New York), high, low, VWAP and QQQ's average daily range over the
+// last 20 sessions, for the live reversal tracker (executor/reversal_live.py; watches only).
+// The first part of the message is unchanged.
+// One alert on BATS:QQQ, 5 minutes, "Any alert() function call", webhook to the receiver.
 //@version=6
 indicator("DTS QQQ Open", overlay = true)
 
 var float dayOpen = na
+var float pv = 0.0
+var float vol = 0.0
 if session.isfirstbar_regular
     dayOpen := open
+    pv := 0.0
+    vol := 0.0
+pv += hlc3 * nz(volume)
+vol += nz(volume)
+float dayVwap = vol > 0 ? pv / vol : close
+float range20 = request.security(syminfo.tickerid, "D", ta.sma(high - low, 20)[1], lookahead = barmerge.lookahead_on)
 
 plot(dayOpen, "09:30 open", color = color.orange, linewidth = 2, style = plot.style_linebr)
 
 if barstate.isconfirmed and session.ismarket and not na(dayOpen)
-    alert("DTS: QQQ 5M CLOSE " + str.tostring(close, "0.00") + " | open " + str.tostring(dayOpen, "0.00"), alert.freq_once_per_bar_close)
+    string more = na(range20) ? "" : " | bar " + str.format_time(time_close, "HH:mm", "America/New_York") + " | high " + str.tostring(high, "0.00") + " | low " + str.tostring(low, "0.00") + " | VWAP " + str.tostring(dayVwap, "0.00") + " | range20 " + str.tostring(range20, "0.00")
+    alert("DTS: QQQ 5M CLOSE " + str.tostring(close, "0.00") + " | open " + str.tostring(dayOpen, "0.00") + more, alert.freq_once_per_bar_close)
